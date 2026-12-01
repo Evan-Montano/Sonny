@@ -29,8 +29,8 @@ namespace Core {
             std::vector<float> positionScales(vectorSize, 1.0F);
 
             if (vectorSize > 1) {
-                constexpr double halfLifeSeconds = 10.0;
-                constexpr double averageWeight = 1.3;
+                constexpr double halfLifeSeconds = DIRECTION_WEIGHT_HALF_LIFE_SECONDS;
+                constexpr double averageWeight = AVERAGE_DIRECTION_WEIGHT;
 
                 const double newestPosition = static_cast<double>(vectorSize - 1);
                 const double decayPerSecond = std::exp2(-1.0 / halfLifeSeconds);

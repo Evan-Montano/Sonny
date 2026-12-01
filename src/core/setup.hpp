@@ -32,7 +32,7 @@ namespace Core {
          * @brief When true, "Update Indexes" reuses complete magnitude/direction pairs and rebuilds
          * missing or incomplete pairs. Set to false to rebuild every active input window from scratch
          * after changing the source records, date range, vector construction, or temporal weights.
-         * Completeness checks do not track what the indexes were built from.
+         * Direction settings are validated, but completeness checks do not fingerprint source records.
          */
         inline constexpr bool REUSE_EXISTING_INDEXES = false;
 

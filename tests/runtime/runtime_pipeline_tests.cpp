@@ -293,8 +293,9 @@ TEST(PredictionAnalyticsTests, ImmediatelyScoresTheCapturedSecondsAfterTheInputA
     forecast.CumulativeChanges.fill(0.02);
     std::array<Runtime::LiveRecord, Runtime::PredictionEvaluationWindow> future{};
     for (std::size_t i = 0; i < future.size(); ++i) {
-        future[i] = MakeLiveRecord(101 + i, 0.01f * static_cast<float>(i + 1));
-        future[i].TimestampMs += static_cast<std::int64_t>(i * 100);
+        // Binary-exact deltas keep the longer cumulative sums free of float rounding noise.
+        future[i] = MakeLiveRecord(101 + i, 0.015625f * static_cast<float>(i + 1));
+        future[i].TimestampMs += static_cast<std::int64_t>((i * 100) % 1000);
     }
 
     const auto report = Runtime::PredictionAnalytics::Evaluate(forecast, future);
@@ -304,7 +305,7 @@ TEST(PredictionAnalyticsTests, ImmediatelyScoresTheCapturedSecondsAfterTheInputA
     for (const auto& evaluation : report.Horizons) {
         const double horizon = static_cast<double>(evaluation.HorizonSeconds);
         ASSERT_TRUE(evaluation.ActualChange.has_value());
-        EXPECT_NEAR(*evaluation.ActualChange, 0.01 * horizon * (horizon + 1) / 2, 1e-7);
+        EXPECT_DOUBLE_EQ(*evaluation.ActualChange, 0.015625 * horizon * (horizon + 1) / 2);
         EXPECT_EQ(evaluation.ObservedSeconds, evaluation.HorizonSeconds);
     }
     const auto text = Runtime::PredictionAnalytics::FormatReport(report);
@@ -333,6 +334,34 @@ TEST(PredictionAnalyticsTests, CarriedForwardSecondsMakeOnlyTheirAffectedHorizon
         }
     }
     EXPECT_NE(Runtime::PredictionAnalytics::FormatReport(report).find("INCOMPLETE"), std::string::npos);
+}
+
+TEST(PredictionAnalyticsTests, FiveSecondSnapshotsEvaluateOverlappingFuturesIndependently) {
+    Runtime::LiveInputWindow window;
+    for (std::size_t second = 0; second < Runtime::LiveInputWindow::CAPACITY; ++second) {
+        window.Push(MakeLiveRecord(second, static_cast<float>(second)));
+    }
+    const auto first = window.TakeSnapshotIfUpdated();
+    ASSERT_TRUE(first.has_value());
+    for (std::size_t second = Runtime::LiveInputWindow::CAPACITY;
+         second < Runtime::LiveInputWindow::CAPACITY + 5; ++second) {
+        window.Push(MakeLiveRecord(second, static_cast<float>(second)));
+    }
+    const auto second = window.TakeSnapshotIfUpdated();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->LastTimestampMs, first->LastTimestampMs + 5000);
+    EXPECT_EQ(first->Future[5].TimestampMs, second->Future.front().TimestampMs);
+
+    for (const auto* snapshot : {&*first, &*second}) {
+        const auto report = Runtime::PredictionAnalytics::Evaluate(
+            Runtime::PredictionForecast{.AsOfTimestampMs = snapshot->LastTimestampMs}, snapshot->Future);
+        for (const auto& horizon : report.Horizons) {
+            const double start = snapshot->LastTimestampMs / 1000 + 1;
+            const double count = static_cast<double>(horizon.HorizonSeconds);
+            ASSERT_TRUE(horizon.ActualChange.has_value());
+            EXPECT_DOUBLE_EQ(*horizon.ActualChange, count * (2 * start + count - 1) / 2);
+        }
+    }
 }
 
 TEST(PredictionAnalyticsTests, RejectsFutureThatIsShortOverlongOrMisaligned) {
@@ -842,6 +871,31 @@ TEST_F(PredictionExperimentTests, SkipsSnapshotsOutsideTheSession) {
 
 TEST_F(PredictionExperimentTests, RejectsAnUnconfiguredInputWindow) {
     EXPECT_THROW(Runtime::PredictionExperiment({25}), std::invalid_argument);
+}
+
+TEST_F(PredictionExperimentTests, SkipsFuturesThatReachTheCloseAndAfterHoursSnapshots) {
+    Runtime::PredictionExperiment experiment({WINDOW}, 2);
+    auto snapshot = MakeSnapshot(Days[0].second, 5000, Runtime::SESSION_SECONDS - Runtime::PredictionEvaluationWindow);
+    EXPECT_TRUE(experiment.RunSnapshot(snapshot).empty());
+    snapshot.LastTimestampMs = THURSDAY_OPEN_MS + Runtime::SESSION_SECONDS * 1000;
+    EXPECT_TRUE(experiment.RunSnapshot(snapshot).empty());
+}
+
+TEST_F(PredictionExperimentTests, LastEligibleHistoricalWindowHasAFullFutureInsideTheSession) {
+    constexpr std::size_t window = Core::DEFAULT_INPUT_WINDOW_SECONDS;
+    constexpr std::size_t lastInputSecond = Runtime::SESSION_SECONDS - Runtime::PredictionEvaluationWindow - 1;
+    BuildIndexes(window);
+    Runtime::PredictionExperiment experiment({window}, 2);
+    const auto snapshot = MakeSnapshot(Days[0].second, lastInputSecond, lastInputSecond);
+    const auto rows = experiment.RunSnapshot(snapshot);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_TRUE(HasEveryForecast(rows[0]));
+    EXPECT_TRUE(FoundExactMatch(rows[0], Days[0].second, lastInputSecond));
+    EXPECT_EQ(snapshot.Future.back().TimestampMs, THURSDAY_OPEN_MS + (Runtime::SESSION_SECONDS - 1) * 1000);
+    for (const auto& report : rows[0]) {
+        EXPECT_EQ(report->ObservedSeconds, Runtime::PredictionEvaluationWindow);
+        for (const auto& horizon : report->Horizons) EXPECT_TRUE(horizon.ActualChange.has_value());
+    }
 }
 
 TEST_F(PredictionExperimentTests, RejectsALimitOfNoSegments) {

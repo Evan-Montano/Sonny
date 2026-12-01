@@ -46,6 +46,24 @@ namespace Core {
 
     namespace {
 
+        std::filesystem::path DirectionConfigurationPath(const std::filesystem::path& metadataPath) {
+            return metadataPath.parent_path() / (metadataPath.stem().string() + ".direction.json");
+        }
+
+        bool DirectionConfigurationMatches(const std::filesystem::path& metadataPath, const std::size_t window) {
+            try {
+                const auto json = Common::JsonUtility::FromFile(DirectionConfigurationPath(metadataPath));
+                return json.Get<int>("schema_version") == 1 &&
+                    json.Get<std::string>("transform") == "sign_sqrt_normalized_exponential" &&
+                    json.Get<std::size_t>("input_window_seconds") == window &&
+                    json.Get<double>("half_life_seconds") == DIRECTION_WEIGHT_HALF_LIFE_SECONDS &&
+                    json.Get<double>("average_weight") == AVERAGE_DIRECTION_WEIGHT;
+            }
+            catch (const std::exception&) {
+                return false;
+            }
+        }
+
         /**
          * @brief Appends the window length and optional sub-index type to a base path: <base>/<N>s[/<type>].
          */
@@ -103,13 +121,13 @@ namespace Core {
         const std::size_t inputWindowSeconds,
         std::optional<std::string_view> indexType
     ) {
-        // The direction index does not use normalization-parameter files.
         const bool requiresNormalization = (indexType.has_value() && *indexType == INX_TYPE_DIRECTION) == false;
 
         return Common::Storage::FileExists(GetIndexPath(numOfSeconds, inputWindowSeconds, indexType)) &&
             Common::Storage::FileExists(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType)) &&
-            (requiresNormalization == false ||
-                Common::Storage::FileExists(GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType)));
+            (requiresNormalization
+                ? Common::Storage::FileExists(GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType))
+                : DirectionConfigurationMatches(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType), inputWindowSeconds));
     }
 
     void HalfHourIndex::DeleteFiles(
@@ -120,7 +138,8 @@ namespace Core {
         for (const auto& path : {
             GetIndexPath(numOfSeconds, inputWindowSeconds, indexType),
             GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType),
-            GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType)
+            GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType),
+            DirectionConfigurationPath(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType))
         }) {
             std::error_code error;
             Common::Storage::DeleteFile(path, error);
@@ -210,6 +229,10 @@ namespace Core {
 
     void HalfHourIndex::Initialize() {
         if (Common::Storage::FileExists(this->_indexPath)) {
+            // Check before reading the large FAISS payload.
+            if (_indexType == INX_TYPE_DIRECTION) {
+                LoadDirectionConfiguration();
+            }
             Logger::Info(
                 std::format(
                     "Loading FAISS index: {}",
@@ -278,6 +301,9 @@ namespace Core {
             if (Common::Storage::FileExists(this->_metadataPath)) {
                 LoadMetadata();
             }
+            else {
+                throw std::runtime_error("Index metadata is missing. Rebuild the indexes.");
+            }
 
             // Laod the normalization parameters associated with this index.
             if (this->_indexType.has_value() && *this->_indexType == INX_TYPE_MAGNITUDE) {
@@ -331,6 +357,9 @@ namespace Core {
                 if (this->_indexType.has_value() && *this->_indexType == INX_TYPE_MAGNITUDE) {
                     SaveNormalizationParametersToDisk();
                 }
+                if (_indexType == INX_TYPE_DIRECTION) {
+                    SaveDirectionConfigurationToDisk();
+                }
             }
             catch (const std::exception& e) {
                 Logger::Error(
@@ -347,6 +376,9 @@ namespace Core {
     void HalfHourIndex::LoadMetadata() {
         Logger::Info(std::format("Loading metadata: {}", _metadataPath.string()), true);
         _windowLocations = Common::Storage::ReadBinaryRecords<WindowLocation>(_metadataPath);
+        if (_windowLocations.size() != static_cast<std::size_t>(_index.ntotal)) {
+            throw std::runtime_error("Index metadata count does not match its vectors. Rebuild the indexes.");
+        }
         Logger::Info("Successfully loaded metadata", true);
     }
 
@@ -470,6 +502,24 @@ namespace Core {
             ),
             true
         );
+    }
+
+    void HalfHourIndex::LoadDirectionConfiguration() const {
+        if (DirectionConfigurationMatches(_metadataPath, _inputWindowSeconds) == false) {
+            throw std::runtime_error("Direction configuration is missing or incompatible. Rebuild the indexes.");
+        }
+        Logger::Info(std::format("{}s direction index: exponential half-life {}s, average weight {}.",
+            _inputWindowSeconds, DIRECTION_WEIGHT_HALF_LIFE_SECONDS, AVERAGE_DIRECTION_WEIGHT), true);
+    }
+
+    void HalfHourIndex::SaveDirectionConfigurationToDisk() const {
+        Common::JsonUtility json{};
+        json.Set("schema_version", 1);
+        json.Set("transform", "sign_sqrt_normalized_exponential");
+        json.Set("input_window_seconds", _inputWindowSeconds);
+        json.Set("half_life_seconds", DIRECTION_WEIGHT_HALF_LIFE_SECONDS);
+        json.Set("average_weight", AVERAGE_DIRECTION_WEIGHT);
+        Common::Storage::WriteFileAtomically(DirectionConfigurationPath(_metadataPath), json.ToString());
     }
 
     void HalfHourIndex::SetNormalizationParameters(const NormalizationParameters &parameters) {

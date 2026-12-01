@@ -106,7 +106,7 @@ namespace Runtime {
          *
          * @param snapshot Captured input and future; every configuration ends at the same input boundary.
          * @return One entry per entry in InputWindows(), in the same order. Empty when the snapshot
-         * falls outside any historical session (pre-market or weekend).
+         * falls outside a historical session or its held-out future reaches the close.
          */
         std::vector<EvaluationRow> RunSnapshot(const LiveInputWindow::Snapshot& snapshot);
 

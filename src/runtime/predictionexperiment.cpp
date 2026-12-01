@@ -79,8 +79,8 @@ namespace Runtime {
     std::vector<PredictionExperiment::EvaluationRow> PredictionExperiment::RunSnapshot(const LiveInputWindow::Snapshot& snapshot) {
         const std::optional<std::size_t> lastSecond = GetSecondsSinceMarketOpen(snapshot.LastTimestampMs);
 
-        // Pre-market and weekend data has no historical session to compare against.
-        if (lastSecond.has_value() == false) {
+        // Keep the input anchor and its entire future inside the regular session.
+        if (lastSecond.has_value() == false || *lastSecond + FORECAST_HORIZON_SECONDS >= SESSION_SECONDS) {
             return {};
         }
 
@@ -232,7 +232,7 @@ namespace Runtime {
             }
 
             const std::vector<Core::MLRecord>* day = HistoricalRecords.Find(result.TradingDayId);
-            if (day == nullptr) {
+            if (day == nullptr || day->size() != SESSION_SECONDS) {
                 continue;
             }
 

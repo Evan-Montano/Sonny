@@ -213,6 +213,12 @@ namespace Core {
          */
         void SaveNormalizationParametersToDisk() const;
 
+        /** @brief Reject direction indexes whose stored transform differs from this build. */
+        void LoadDirectionConfiguration() const;
+
+        /** @brief Persist the direction transform used to construct this index. */
+        void SaveDirectionConfigurationToDisk() const;
+
         // FRIENDS AND TEST OVERLOADS
         friend class ::HalfHourIndex_Test;
 

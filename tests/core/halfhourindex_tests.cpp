@@ -6,6 +6,7 @@
 #include "core/halfhourmultiindex.hpp"
 #include "core/inputconfig.hpp"
 #include "core/transformer.hpp"
+#include "common/jsonutil.hpp"
 
 #include <gtest/gtest.h>
 
@@ -98,6 +99,15 @@ protected:
     }
 
     // === HELPERS === //
+
+    static double DirectionWeight(const std::size_t position, const std::size_t window) {
+        double sum = 0.0;
+        for (std::size_t age = 0; age < window; ++age) {
+            sum += std::exp2(-static_cast<double>(age) / 30.0);
+        }
+        return 1.3 * static_cast<double>(window) *
+            std::exp2(-static_cast<double>(window - 1 - position) / 30.0) / sum;
+    }
 
     static Core::NormalizationParameters MakeParameters(const double mean = 0.0, const double stddev = 1.0) {
         return Core::NormalizationParameters{
@@ -271,7 +281,7 @@ TEST_F(HalfHourIndex_Test, DirectionVectorsUseWeightsBasedOnTheirConfiguredDimen
         for (std::size_t i = 0; i < WINDOW; ++i) {
             const float delta = records[v + i].MidDelta;
             const float direction = delta > 0.0f ? 1.0f : (delta < 0.0f ? -1.0f : 0.0f);
-            const double weight = 0.4 + 1.8 * (static_cast<double>(i) / static_cast<double>(WINDOW - 1));
+            const double weight = DirectionWeight(i, WINDOW);
             const float expected = direction * static_cast<float>(std::sqrt(weight));
             EXPECT_FLOAT_EQ(vectors[v][i], expected) << "vector " << v << ", second " << i;
         }
@@ -299,7 +309,7 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
 
     double totalWeight = 0.0;
     for (std::size_t position = 0; position < window; ++position) {
-        const double weight = 0.4 + 1.8 * (static_cast<double>(position) / static_cast<double>(window - 1));
+        const double weight = DirectionWeight(position, window);
         totalWeight += weight;
         const float direction = records[position].MidDelta > 0.0F ? 1.0F : -1.0F;
         const float expected = direction * static_cast<float>(std::sqrt(weight));
@@ -308,10 +318,12 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
 
     EXPECT_NEAR(totalWeight / static_cast<double>(window), 1.3, 1e-12);
 
-    const float oldestScale = static_cast<float>(std::sqrt(0.4));
-    const float newestScale = static_cast<float>(std::sqrt(2.2));
+    const float oldestScale = static_cast<float>(std::sqrt(DirectionWeight(0, window)));
+    const float newestScale = static_cast<float>(std::sqrt(DirectionWeight(window - 1, window)));
     EXPECT_FLOAT_EQ(directionVectors.front().front(), oldestScale);
     EXPECT_FLOAT_EQ(directionVectors.front().back(), records.back().MidDelta * newestScale);
+    const double newestWeight = std::pow(directionVectors.front().back(), 2);
+    EXPECT_NEAR(std::pow(directionVectors.front()[window - 31], 2) / newestWeight, 0.5, 1e-6);
 
     const auto magnitudeVectors = ReadStoredVectors(
         IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_MAGNITUDE)
@@ -329,7 +341,7 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
     double expectedSquaredDistance = 0.0;
     for (const std::size_t position : flippedPositions) {
         query[position].MidDelta = -query[position].MidDelta;
-        const double weight = 0.4 + 1.8 * (static_cast<double>(position) / static_cast<double>(window - 1));
+        const double weight = DirectionWeight(position, window);
         expectedSquaredDistance += 4.0 * weight;
     }
 
@@ -651,12 +663,13 @@ TEST_F(HalfHourIndex_Test, FilesExistRequiresEveryFileOfBothSubIndexes) {
     EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Core::INPUT_WINDOW_CONFIGURATIONS[1]));
     EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(1800, WINDOW));
 
-    const std::array<std::filesystem::path, 5> requiredFiles{
+    const std::array<std::filesystem::path, 6> requiredFiles{
         IndexPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_MAGNITUDE),
         MetadataPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_MAGNITUDE),
         NormalizationPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_MAGNITUDE),
         IndexPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_DIRECTION),
-        MetadataPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_DIRECTION)
+        MetadataPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_DIRECTION),
+        MetadataPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_DIRECTION).replace_extension(".direction.json")
     };
 
     for (const std::filesystem::path& file : requiredFiles) {
@@ -684,6 +697,32 @@ TEST_F(HalfHourIndex_Test, RejectsMagnitudeIndexWithoutNormalizationParameters) 
 
     std::filesystem::remove(NormalizationPath(SEGMENT_START, WINDOW, Core::HalfHourIndex::INX_TYPE_MAGNITUDE));
 
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+}
+
+TEST_F(HalfHourIndex_Test, RejectsMissingOrIncompatibleDirectionConfiguration) {
+    BuildIndex(MakeRecords(WINDOW));
+    const auto path = MetadataPath(SEGMENT_START, WINDOW, Core::HalfHourIndex::INX_TYPE_DIRECTION)
+        .replace_extension(".direction.json");
+    const auto original = Common::JsonUtility::FromFile(path);
+
+    for (const auto& key : {"schema_version", "input_window_seconds", "half_life_seconds", "average_weight", "transform"}) {
+        auto changed = original;
+        if (std::string_view(key) == "transform") changed.Set(key, "linear");
+        else changed.Set(key, 999);
+        std::ofstream(path) << changed.ToString();
+        EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW)) << key;
+        EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error) << key;
+    }
+    std::filesystem::remove(path);
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW));
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+}
+
+TEST_F(HalfHourIndex_Test, RejectsMetadataCountThatDoesNotMatchItsIndex) {
+    BuildIndex(MakeRecords(WINDOW + 2));
+    const auto path = MetadataPath(SEGMENT_START, WINDOW, Core::HalfHourIndex::INX_TYPE_DIRECTION);
+    std::filesystem::resize_file(path, 12);
     EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
 }
 

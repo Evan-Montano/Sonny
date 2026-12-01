@@ -50,7 +50,7 @@ namespace Runtime {
          * @brief Time between prediction cycles.
          */
         static constexpr std::chrono::seconds PREDICTION_INTERVAL{
-            static_cast<std::chrono::seconds::rep>(PredictionEvaluationWindow)
+            5
         };
 
         /**

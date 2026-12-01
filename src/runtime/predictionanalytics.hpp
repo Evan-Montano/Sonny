@@ -19,7 +19,7 @@ namespace Runtime {
      * @brief Seconds after the forecast at which predicted and actual cumulative moves are compared.
      */
     inline constexpr auto PredictionEvaluationHorizons = std::to_array<std::size_t>({
-        1, 2, 3, 4, 5
+        5, 10, 15, 30, 60
     });
 
     /**
