@@ -5,36 +5,44 @@
 
 #include <cstddef>
 #include <array>
+#include <algorithm>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace Core {
 
-    /** @brief Half-life of direction squared-distance weights, in one-second coordinates. */
-    inline constexpr double DIRECTION_WEIGHT_HALF_LIFE_SECONDS = 30.0;
-
     /** @brief Mean direction squared-distance weight across a complete input window. */
     inline constexpr double AVERAGE_DIRECTION_WEIGHT = 1.3;
 
-    /**
-     * @brief Every input-window length (in seconds) the runtime compares side by side.
-     * Each length has its own set of indexes under storage/indexes/<N>s/.
-     */
-    inline constexpr auto INPUT_WINDOW_CONFIGURATIONS = std::to_array<std::size_t>({
-        20, 30, 45, 120
+    /** @brief Describes the elapsed time represented by a historical query and its direction weights. */
+    struct TemporalResolution {
+        // MEMBERS
+        std::size_t InputSeconds;
+        std::size_t BucketSeconds;
+        double HalfLifeSeconds;
+    };
+
+    inline constexpr auto RESOLUTIONS = std::to_array<TemporalResolution>({
+        {60, 1, 15}, {120, 2, 30}, {180, 3, 45}, {300, 5, 75}, {600, 10, 150}
     });
+
+    inline constexpr auto INPUT_WINDOW_CONFIGURATIONS = [] {
+        std::array<std::size_t, RESOLUTIONS.size()> windows{};
+        for (std::size_t i = 0; i < windows.size(); ++i) windows[i] = RESOLUTIONS[i].InputSeconds;
+        return windows;
+    }();
 
     /**
      * @brief Longest configured window, used as the live buffer size when every window is active.
      */
-    inline constexpr std::size_t MAX_INPUT_WINDOW_SECONDS = INPUT_WINDOW_CONFIGURATIONS.back();
+    inline constexpr std::size_t MAX_INPUT_WINDOW_SECONDS = std::ranges::max(INPUT_WINDOW_CONFIGURATIONS);
 
     /**
      * @brief Default window length for HalfHourIndex constructors that omit a size.
      * "Update Indexes" builds the windows returned by ActiveInputWindows().
      */
-    inline constexpr std::size_t DEFAULT_INPUT_WINDOW_SECONDS = 120;
+    inline constexpr std::size_t DEFAULT_INPUT_WINDOW_SECONDS = 60;
 
     constexpr bool IsSupportedInputWindow(const std::size_t inputWindowSeconds) {
         for (const std::size_t configuredWindow : INPUT_WINDOW_CONFIGURATIONS) {
@@ -87,11 +95,7 @@ namespace Core {
      * are loaded, and the set follows the clock as the session moves on: in the last hour with a
      * limit of 8, the 8 segments from 12:00 to the close are searched.
      *
-     * Each index stores every overlapping window in full, so memory grows with the input window.
-     * With the current corpus (about 4.09 million windows per segment) one segment costs roughly
-     * 34 MB per second of input window for its two indexes and their metadata:
-     * about 4.0 GB at 120s, 1.6 GB at 45s, 1.1 GB at 30s, and 0.7 GB at 20s. Multiply by the selected per-window
-     * limit and the number of active windows to get the total. Values above 13 behave as 13.
+     * Runtime estimates the selected working set before loading FAISS indexes.
      */
     inline constexpr std::size_t MAX_LOADED_SEGMENTS = 3;
 
@@ -135,11 +139,33 @@ namespace Core {
         return SelectInputWindows(USE_ALL_INPUT_WINDOWS, SELECTED_INPUT_WINDOW_SECONDS);
     }
 
+    constexpr std::size_t ResolutionIndex(std::size_t window) {
+        for (std::size_t i = 0; i < INPUT_WINDOW_CONFIGURATIONS.size(); ++i) {
+            if (INPUT_WINDOW_CONFIGURATIONS[i] == window) return i;
+        }
+        throw std::invalid_argument("Unsupported temporal resolution");
+    }
+
+    constexpr std::size_t BucketDuration(std::size_t window) {
+        return RESOLUTIONS[ResolutionIndex(window)].BucketSeconds;
+    }
+
+    constexpr double DirectionHalfLife(std::size_t window) {
+        return RESOLUTIONS[ResolutionIndex(window)].HalfLifeSeconds;
+    }
+
+    static_assert([] {
+        for (auto window : INPUT_WINDOW_CONFIGURATIONS) {
+            if (!BucketDuration(window) || window % BucketDuration(window) || DirectionHalfLife(window) <= 0) return false;
+        }
+        return true;
+    }());
+
     /**
-     * @brief Number of floats in a FAISS vector: one feature (MidDelta) per second.
+     * @brief Number of floats in a FAISS vector: one feature per displacement bucket.
      */
     constexpr std::size_t InputVectorDimension(const std::size_t inputWindowSeconds) {
-        return inputWindowSeconds;
+        return inputWindowSeconds / BucketDuration(inputWindowSeconds);
     }
 
     /**

@@ -3,8 +3,11 @@
 // forecasting, and the prediction experiment that ties them to the indexes.
 
 #include "common/datetime.hpp"
+#include "common/jsonutil.hpp"
 #include "core/halfhourmultiindex.hpp"
 #include "core/inputconfig.hpp"
+#include "core/training.hpp"
+#include "runtime/replay.hpp"
 #include "core/sessionmultiindex.hpp"
 #include "core/transformer.hpp"
 #include "runtime/forecast.hpp"
@@ -525,7 +528,7 @@ TEST(ForecastTests, FlatDirectionMatchesDoNotVote) {
 
     // Cumulative moves below FLAT_MOVE_EPSILON count as flat for every horizon.
     Runtime::HistoricalMatch flat{.Weight = 10.0};
-    flat.MidDeltas.fill(Runtime::FLAT_MOVE_EPSILON / 100.0);
+    flat.MidDeltas.fill(Runtime::FLAT_MOVE_EPSILON / (2 * Runtime::PredictionEvaluationWindow));
     Runtime::HistoricalMatch up{.Weight = 1.0};
     up.MidDeltas.fill(0.01);
 
@@ -1084,4 +1087,120 @@ TEST_F(PredictionExperimentTests, ChangingHeldOutFutureNeverChangesAnyConfigured
             EXPECT_NE(first[window][i]->Horizons.back().ActualChange, second[window][i]->Horizons.back().ActualChange);
         }
     }
+}
+
+TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
+    const std::string cutoff = Days[1].first;
+    std::string identity;
+    {
+        Core::TrainingCorpus training(cutoff);
+        ASSERT_EQ(training.Days.size(), 1u);
+        identity = training.Identity;
+        training.BuildSegment(300, 0);
+        Core::HalfHourMultiIndex index(0, 300, &training);
+        const auto& records = Days.front().second;
+        const auto results = index.Query(std::span(records).subspan(17, 300), 1);
+        ASSERT_EQ(results.MagnitudeResults.size(), 1u);
+        EXPECT_EQ(results.MagnitudeResults.front().RecordIndex, 17u);
+        EXPECT_FLOAT_EQ(results.MagnitudeResults.front().Distance, 0);
+        Core::NormalizationAccumulator expected;
+        for (auto b : Core::BucketDisplacements(std::span(records).first(1800 + 299), 5))
+            expected.AddRecord({std::abs(b.MidDelta)});
+        EXPECT_DOUBLE_EQ(index.GetNormalizationParameters().MidDeltaMean, expected.GetParameters().MidDeltaMean);
+        Runtime::HistoricalRecordStore store(&training);
+        EXPECT_THROW(store.Find(Core::HalfHourIndex::ToShortLocationArray(cutoff + ".rec")), std::runtime_error);
+    }
+    // Altering an evaluation file cannot change any derived training artifact.
+    std::ofstream("storage/records/" + cutoff + ".rec", std::ios::trunc) << "unreadable evaluation data";
+    {
+        Core::TrainingCorpus training(cutoff);
+        EXPECT_EQ(training.Identity, identity);
+        EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(0, 300, &training));
+        // A syntactically valid normalization sidecar from another build must fail closed.
+        for (const auto& file : std::filesystem::recursive_directory_iterator("storage/metadata")) {
+            if (!file.path().string().ends_with(".normalization.json"))
+                continue;
+            auto json = Common::JsonUtility::FromFile(file.path());
+            json.Set("mid_delta_mean", 1.0);
+            std::ofstream(file.path()) << json.ToString();
+        }
+        EXPECT_THROW(Core::HalfHourMultiIndex(0, 300, &training), std::runtime_error);
+    }
+    auto settings = Core::ExperimentSettings{};
+    settings.Cutoff = cutoff;
+    settings.Dates = {Days.front().first};
+    EXPECT_THROW(settings.Validate(true), std::invalid_argument);
+}
+
+TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEvents) {
+    const auto date = Days[1].first;
+    Core::TrainingCorpus training(date);
+    training.BuildSegment(60, 0);
+    training.BuildSegment(120, 0);
+    const auto open = Core::SessionOpen(date).GetTimestampMilliseconds();
+    constexpr int seconds = 245;
+    std::vector<Core::MLRecord> records(seconds + 2);
+    for (int i = 1; i <= seconds + 1; ++i)
+        records[i].MidDelta = ((i % 7) - 3) / 64.0f;
+
+    auto run = [&](bool replay) {
+        Runtime::PredictionExperiment experiment({60, 120}, 1, &training);
+        std::ostringstream log;
+        experiment.SetOutput(log, replay ? "offline" : "live", date);
+        if (replay) {
+            std::istringstream input(std::string(reinterpret_cast<const char*>(records.data()),
+                                                 records.size() * sizeof(Core::MLRecord)));
+            Runtime::ReplaySession(input, open, [&](const Runtime::LiveRecord& r) {
+                if (r.TimestampMs > open + seconds * 1000)
+                    return false;
+                experiment.Observe(r);
+                return true;
+            });
+        } else {
+            Runtime::OneSecondAggregator aggregator([&](const Runtime::LiveRecord& r) { experiment.Observe(r); },
+                                                    [&] { experiment.ResetSession(); });
+            double mid = 100.0;
+            for (int i = 0; i <= seconds + 1; ++i) {
+                mid += records[i].MidDelta;
+                aggregator.AddQuote(MakeQuote(open + i * 1000, mid - 0.125, mid + 0.125));
+            }
+        }
+        experiment.ResetSession();
+        std::istringstream lines(log.str());
+        std::vector<nlohmann::json> events;
+        for (std::string line; std::getline(lines, line);) {
+            auto event = nlohmann::json::parse(line);
+            if (event["event"] == "performance")
+                continue;
+            event.erase("mode");
+            event.erase("source");
+            events.push_back(std::move(event));
+        }
+        return events;
+    };
+    const auto live = run(false);
+    ASSERT_FALSE(live.empty());
+    EXPECT_EQ(live, run(true));
+    EXPECT_EQ(live, run(true));
+    bool scored = false, earlierControl = false, unfinished = false;
+    for (const auto& event : live) {
+        auto anchor = event["anchor_ms"].get<std::int64_t>();
+        EXPECT_EQ((anchor - open) % 5000, 0);
+        if (event["event"] == "forecast" && anchor == open + 60000 && event["input_seconds"] == 60)
+            earlierControl = true;
+        if (event["event"] != "evaluation")
+            continue;
+        if (anchor == open + 60000) {
+            scored = true;
+            double expected = 0;
+            for (int i = 61; i <= 240; ++i)
+                expected += records[i].MidDelta;
+            EXPECT_EQ(event["outcomes"].back()["actual"], expected);
+        }
+        if (event["outcomes"].back()["actual"].is_null())
+            unfinished = true;
+    }
+    EXPECT_TRUE(scored);
+    EXPECT_TRUE(earlierControl);
+    EXPECT_TRUE(unfinished);
 }

@@ -50,7 +50,8 @@ private:
 
     // Sandbox menu
     std::vector<std::string> SandboxEntries = {
-        "Sandbox Webull SPY Quote Stream",
+        "Live Runtime (Webull sandbox)",
+        "Offline Runtime",
         "Back"
     };
 
@@ -297,6 +298,9 @@ public:
                     DispatchOperation(&Runtime::BeginSandboxRuntime);
                     break;
                 case 1:
+                    DispatchOperation(&Runtime::BeginOfflineRuntime);
+                    break;
+                case 2:
                     // Back to main menu
                     this->CurrentMenu = 0;
                     break;

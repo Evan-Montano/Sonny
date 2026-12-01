@@ -2,6 +2,7 @@
 // Implementation of the historical .rec file cache.
 
 #include "historicalrecordstore.hpp"
+#include "core/training.hpp"
 #include "common/logger.hpp"
 #include "common/storage.hpp"
 
@@ -18,6 +19,12 @@ namespace Runtime {
         std::string date(tradingDayId.data(), tradingDayId.size());
         date.insert(4, "-");
         date.insert(7, "-");
+
+        if (const auto* corpus = Training) {
+            const auto day = corpus->Days.find(date);
+            if (day == corpus->Days.end()) throw std::runtime_error("Match outside pinned training corpus: " + date);
+            return &day->second;
+        }
 
         if (const auto cached = Cache.find(date); cached != Cache.end()) {
             return &cached->second;

@@ -9,6 +9,23 @@
 
 namespace Core {
 
+    // One displacement for each eligible one-second start. Selecting every width-th
+    // entry from any anchor gives contiguous, endpoint-aligned input buckets.
+    std::vector<MLRecord> BucketDisplacements(std::span<const MLRecord> records, std::size_t width) {
+        if (!width) throw std::invalid_argument("Bucket duration must be positive");
+        std::vector<MLRecord> result;
+        if (records.size() < width) return result;
+        result.reserve(records.size() - width + 1);
+        for (std::size_t start = 0; start + width <= records.size(); ++start) {
+            double net = 0;
+            for (auto record : records.subspan(start, width)) net += record.MidDelta;
+            if (!std::isfinite(net) || std::abs(net) > std::numeric_limits<float>::max())
+                throw std::invalid_argument("Invalid bucket displacement");
+            result.push_back({static_cast<float>(net)});
+        }
+        return result;
+    }
+
     // ========== NORMALIZATION ACCUMULATOR ========== //
 
     void NormalizationAccumulator::RunningStatistics::Add(double value) {

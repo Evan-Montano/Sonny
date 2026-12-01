@@ -103,10 +103,10 @@ protected:
     static double DirectionWeight(const std::size_t position, const std::size_t window) {
         double sum = 0.0;
         for (std::size_t age = 0; age < window; ++age) {
-            sum += std::exp2(-static_cast<double>(age) / 30.0);
+            sum += std::exp2(-static_cast<double>(age) / 15.0);
         }
         return 1.3 * static_cast<double>(window) *
-            std::exp2(-static_cast<double>(window - 1 - position) / 30.0) / sum;
+            std::exp2(-static_cast<double>(window - 1 - position) / 15.0) / sum;
     }
 
     static Core::NormalizationParameters MakeParameters(const double mean = 0.0, const double stddev = 1.0) {
@@ -290,60 +290,25 @@ TEST_F(HalfHourIndex_Test, DirectionVectorsUseWeightsBasedOnTheirConfiguredDimen
 
 TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWeightsForStorageAndQueries) {
     constexpr std::size_t window = Core::MAX_INPUT_WINDOW_SECONDS;
-    std::vector<Core::MLRecord> records;
-    records.reserve(window);
-
-    for (std::size_t position = 0; position < window; ++position) {
-        records.push_back(Core::MLRecord{
-            .MidDelta = position % 2 == 0 ? 1.0F : -1.0F
-        });
-    }
-
+    constexpr auto dimension = Core::InputVectorDimension(window);
+    constexpr auto width = Core::BucketDuration(window);
+    std::vector<Core::MLRecord> records(window,{1.0f});
     BuildIndex(records, 0, MakeParameters(), window);
-
-    const auto directionVectors = ReadStoredVectors(
-        IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_DIRECTION)
-    );
-    ASSERT_EQ(directionVectors.size(), 1u);
-    ASSERT_EQ(directionVectors.front().size(), window);
-
-    double totalWeight = 0.0;
-    for (std::size_t position = 0; position < window; ++position) {
-        const double weight = DirectionWeight(position, window);
-        totalWeight += weight;
-        const float direction = records[position].MidDelta > 0.0F ? 1.0F : -1.0F;
-        const float expected = direction * static_cast<float>(std::sqrt(weight));
-        EXPECT_FLOAT_EQ(directionVectors.front()[position], expected) << "position " << position;
-    }
-
-    EXPECT_NEAR(totalWeight / static_cast<double>(window), 1.3, 1e-12);
-
-    const float oldestScale = static_cast<float>(std::sqrt(DirectionWeight(0, window)));
-    const float newestScale = static_cast<float>(std::sqrt(DirectionWeight(window - 1, window)));
-    EXPECT_FLOAT_EQ(directionVectors.front().front(), oldestScale);
-    EXPECT_FLOAT_EQ(directionVectors.front().back(), records.back().MidDelta * newestScale);
-    const double newestWeight = std::pow(directionVectors.front().back(), 2);
-    EXPECT_NEAR(std::pow(directionVectors.front()[window - 31], 2) / newestWeight, 0.5, 1e-6);
-
-    const auto magnitudeVectors = ReadStoredVectors(
-        IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_MAGNITUDE)
-    );
-    ASSERT_EQ(magnitudeVectors.size(), 1u);
-    ASSERT_EQ(magnitudeVectors.front().size(), window);
-    for (std::size_t position = 0; position < window; ++position) {
-        EXPECT_FLOAT_EQ(magnitudeVectors.front()[position], 1.0F);
-    }
-
-    std::vector<Core::MLRecord> query = records;
-    constexpr std::array<std::size_t, 5> flippedPositions{
-        0, window / 4, window / 2, 3 * window / 4, window - 1
-    };
-    double expectedSquaredDistance = 0.0;
-    for (const std::size_t position : flippedPositions) {
-        query[position].MidDelta = -query[position].MidDelta;
-        const double weight = DirectionWeight(position, window);
-        expectedSquaredDistance += 4.0 * weight;
-    }
+    const auto vectors = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_DIRECTION));
+    ASSERT_EQ(vectors.size(), 1u);
+    ASSERT_EQ(vectors[0].size(), dimension);
+    double totalWeight = 0;
+    for (auto value : vectors[0]) totalWeight += value * value;
+    EXPECT_NEAR(totalWeight / dimension, 1.3, 1e-6);
+    constexpr auto positionsPerHalfLife = static_cast<std::size_t>(Core::DirectionHalfLife(window) / width);
+    EXPECT_NEAR(std::pow(vectors[0][dimension - 1 - positionsPerHalfLife] / vectors[0].back(),2), 0.5, 1e-6);
+    const auto magnitudes = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_MAGNITUDE));
+    ASSERT_EQ(magnitudes.size(), 1u);
+    ASSERT_EQ(magnitudes[0].size(), dimension);
+    for (auto value : magnitudes[0]) EXPECT_FLOAT_EQ(value,width);
+    auto query = records;
+    std::fill_n(query.begin(),width,Core::MLRecord{-1.0f});
+    const double expectedSquaredDistance = 4 * std::pow(vectors[0].front(),2);
 
     const Core::HalfHourMultiIndex index(SEGMENT_START, window);
     const auto results = index.Query(query, 1);
@@ -751,13 +716,13 @@ TEST_F(HalfHourIndex_Test, RejectsNormalizationFromAnotherInputWindow) {
 // INPUT WINDOW HELPERS
 // ============================================================ //
 
-TEST(InputConfigTests, InputVectorDimensionIsOneFeaturePerSecond) {
+TEST(InputConfigTests, InputVectorDimensionIsOneFeaturePerBucket) {
     for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
-        EXPECT_EQ(Core::InputVectorDimension(window), window);
+        EXPECT_EQ(Core::InputVectorDimension(window), 60u);
         EXPECT_TRUE(Core::IsSupportedInputWindow(window));
     }
 
-    for (const std::size_t unsupported : {0u, 10u, 15u, 25u, 60u}) {
+    for (const std::size_t unsupported : {0u, 10u, 15u, 25u, 65u}) {
         EXPECT_FALSE(Core::IsSupportedInputWindow(unsupported)) << unsupported;
     }
 }

@@ -169,3 +169,14 @@ TEST(WebullQuoteConversionTests, RejectsQuotesWithAnEmptySide) {
     EXPECT_FALSE(Core::WebullQuoteToMLRecord(oneSided, MakeQuote(100.0, 100.02)).has_value());
     EXPECT_FALSE(Core::WebullQuoteToMLRecord(MakeQuote(100.0, 100.02), oneSided).has_value());
 }
+
+TEST(TemporalBuckets, DisplacementsCancelBeforeMagnitudeAndSignAtEveryAnchor) {
+    const std::vector<Core::MLRecord> records{{3},{-2},{4},{-1},{1},{-2}};
+    auto sums = Core::BucketDisplacements(records,5);
+    ASSERT_EQ(sums.size(),2);
+    EXPECT_FLOAT_EQ(sums[0].MidDelta,5);
+    EXPECT_FLOAT_EQ(sums[1].MidDelta,0);
+    const auto control = Core::BucketDisplacements(records,1);
+    ASSERT_EQ(control.size(),records.size());
+    for (std::size_t i=0; i<records.size(); ++i) EXPECT_FLOAT_EQ(control[i].MidDelta,records[i].MidDelta);
+}

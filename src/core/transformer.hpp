@@ -12,6 +12,8 @@
 namespace Core {
 
 
+    std::vector<MLRecord> BucketDisplacements(std::span<const MLRecord> records, std::size_t width);
+
     /**
      * @brief Accumulates statistics across multiple MLRecord collections.
      *

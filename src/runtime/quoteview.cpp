@@ -2,7 +2,7 @@
 // Implementation of the live quote-stream view.
 
 #include "quoteview.hpp"
-#include "liveinputwindow.hpp"
+#include "predictionexperiment.hpp"
 #include "common/datetime.hpp"
 #include "core/inputconfig.hpp"
 
@@ -48,7 +48,9 @@ namespace Runtime {
             }
 
             ftxui::Elements bars;
-            for (const auto& [second, delta] : deltas) {
+            constexpr std::size_t visibleSeconds = 60;
+            for (std::size_t i = deltas.size() - std::min(deltas.size(), visibleSeconds); i < deltas.size(); ++i) {
+                const double delta = deltas[i].second;
                 const std::size_t level = maxDelta < FLAT_THRESHOLD
                     ? 0
                     : std::min<std::size_t>(7, static_cast<std::size_t>(std::ceil(std::abs(delta) / maxDelta * 7.0)));
@@ -56,16 +58,6 @@ namespace Runtime {
             }
 
             return ftxui::hbox(std::move(bars));
-        }
-
-        ftxui::Element RenderWindowBar(const std::size_t windowSize) {
-            std::string bar = "[";
-            for (std::size_t i = 0; i < LiveInputWindow::CAPACITY; ++i) {
-                bar += i < windowSize ? "█" : "·";
-            }
-            bar += "]";
-
-            return ftxui::text(bar);
         }
 
     }
@@ -167,19 +159,20 @@ namespace Runtime {
         const ftxui::Element windowPanel = ftxui::window(
             ftxui::text("ROLLING EVALUATION WINDOW") | ftxui::bold,
             ftxui::vbox({
-                RenderWindowBar(state.WindowSize),
+                ftxui::gauge(state.InputCapacity ? static_cast<float>(state.WindowSize) / state.InputCapacity : 0),
                 ftxui::text(std::format(
                     "{} / {} one-second records ready for comparison",
                     state.WindowSize,
-                    LiveInputWindow::CAPACITY
+                    state.InputCapacity
                 )),
-                ftxui::text(std::format("{}s input + {}s held-out future", Core::LIVE_INPUT_WINDOW_SECONDS, PredictionEvaluationWindow)),
+                ftxui::text(state.ForecastStatus.empty() ? "Waiting for a forecast" :
+                    std::format("{}s forecast ({} matches max)  {}", PredictionEvaluationHorizons.front(), PREDICTION_MATCH_COUNTS.back(), state.ForecastStatus)),
                 ftxui::text("Press Escape to return to the menu.") | ftxui::color(ftxui::Color::GrayDark)
             })
         );
 
         return ftxui::window(
-            ftxui::text(std::format("WEBULL  /  {}  /  {}", state.Symbol, state.Environment)) | ftxui::bold,
+            ftxui::text(std::format("{}  /  {}", state.Symbol, state.Environment)) | ftxui::bold,
             ftxui::vbox({
                 ftxui::hbox({
                     ftxui::text("●  " + state.Status)
@@ -189,7 +182,7 @@ namespace Runtime {
                     ftxui::text(std::format("{} quote updates", state.QuoteCount))
                 }),
                 ftxui::separator(),
-                ftxui::hbox({bookPanel, movementPanel}),
+                state.Environment == "DUKASCOPY REPLAY" ? movementPanel : ftxui::hbox({bookPanel, movementPanel}),
                 sparklinePanel,
                 windowPanel
             })

@@ -29,11 +29,19 @@ namespace Runtime {
             }
         }
 
-        if (Records.size() == CAPACITY) Records.pop_front();
+        if (Records.size() == Capacity) Records.pop_front();
         Records.push_back(record);
         ++Revision;
 
         return Records.size();
+    }
+
+    std::vector<Core::MLRecord> LiveInputWindow::LatestInputs() {
+        std::lock_guard lock(Mutex);
+        std::vector<Core::MLRecord> result;
+        result.reserve(Records.size());
+        for (const auto& record : Records) result.push_back(record.Record);
+        return result;
     }
 
     void LiveInputWindow::Clear() {
@@ -46,7 +54,7 @@ namespace Runtime {
     std::optional<LiveInputWindow::Snapshot> LiveInputWindow::TakeSnapshotIfUpdated() {
         std::lock_guard lock(Mutex);
 
-        if (Records.size() < CAPACITY || Revision == SnapshotRevision) {
+        if (Capacity != CAPACITY || Records.size() < CAPACITY || Revision == SnapshotRevision) {
             return std::nullopt;
         }
 

@@ -15,8 +15,7 @@
 namespace Runtime {
 
     /**
-     * @brief Owns the live pipeline:
-     * quote stream → one-second records → rolling input window → periodic held-out forecasts and immediate evaluation.
+     * @brief Connects a live or replay observation provider to the forecast engine and runtime view.
      */
     class Orchestrator {
     public:
@@ -36,7 +35,7 @@ namespace Runtime {
          * @brief Show the quote view, start the stream, and run the prediction loop until Escape is pressed.
          * Blocks the calling (operation) thread for the lifetime of the view.
          */
-        void Run();
+        void Run(bool offline = false);
 
         /**
          * @brief Ask Run to finish. Safe to call from any thread.
@@ -45,13 +44,6 @@ namespace Runtime {
 
     private:
         // MEMBERS
-
-        /**
-         * @brief Time between prediction cycles.
-         */
-        static constexpr std::chrono::seconds PREDICTION_INTERVAL{
-            5
-        };
 
         /**
          * @brief Minimum time between quote-panel redraws; quotes arrive far faster than the UI needs.
@@ -86,14 +78,6 @@ namespace Runtime {
          */
         std::condition_variable StopSignal;
 
-        // METHODS
-
-        /**
-         * @brief Wait one PREDICTION_INTERVAL, returning early if a stop is requested.
-         *
-         * @return true if the loop should run another cycle.
-         */
-        bool WaitForNextPredictionCycle();
     };
 
     /**
@@ -101,4 +85,5 @@ namespace Runtime {
      *
      */
     void BeginSandboxRuntime();
+    void BeginOfflineRuntime();
 }

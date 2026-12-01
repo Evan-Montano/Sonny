@@ -19,7 +19,7 @@ namespace Runtime {
      * @brief Seconds after the forecast at which predicted and actual cumulative moves are compared.
      */
     inline constexpr auto PredictionEvaluationHorizons = std::to_array<std::size_t>({
-        5, 10, 15, 30, 60
+        5, 10, 15, 30, 60, 90, 120, 180
     });
 
     /**
@@ -105,6 +105,7 @@ namespace Runtime {
         );
 
         /** @brief Format a held-out evaluation as a log-friendly table. */
+        static const char* DirectionResult(double predicted, double actual);
         static std::string FormatReport(const PredictionEvaluationReport& report);
     };
 }

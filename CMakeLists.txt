@@ -85,6 +85,7 @@ target_link_libraries(sonny_common
 )
 
 add_library(sonny_core STATIC
+    src/core/training.cpp
     src/core/halfhourindex.cpp
     src/core/transformer.cpp
     src/core/halfhourmultiindex.cpp
@@ -100,6 +101,7 @@ target_link_libraries(sonny_core
     PUBLIC
         sonny_common
         faiss
+        OpenSSL::Crypto
 )
 
 add_executable(sonny
@@ -152,6 +154,7 @@ target_link_libraries(sonny_webull
 )
 
 add_library(sonny_runtime STATIC
+    src/runtime/replay.cpp
     src/runtime/runtime.cpp
     src/runtime/marketclock.cpp
     src/runtime/onesecondaggregator.cpp

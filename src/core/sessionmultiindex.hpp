@@ -47,7 +47,7 @@ namespace Core {
          *
          * @param inputWindowSeconds Input window the indexes were built for.
          */
-        explicit SessionMultiIndex(std::size_t inputWindowSeconds);
+        explicit SessionMultiIndex(std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
         // METHODS
 
@@ -156,6 +156,7 @@ namespace Core {
          * @brief Number of one-second records in each indexed window.
          */
         std::size_t _inputWindowSeconds;
+        const TrainingCorpus* Training;
 
         /**
          * @brief One entry per segment in session order; nullptr where the segment is unavailable.

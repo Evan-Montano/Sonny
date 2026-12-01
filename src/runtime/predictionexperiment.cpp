@@ -6,6 +6,7 @@
 #include "common/logger.hpp"
 #include "core/halfhourindex.hpp"
 #include "marketclock.hpp"
+#include "core/training.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,27 +45,29 @@ namespace Runtime {
 
     PredictionExperiment::PredictionExperiment(
         std::vector<std::size_t> inputWindows,
-        const std::size_t maxLoadedSegments
+        const std::size_t maxLoadedSegments, const Core::TrainingCorpus* training
     )
         : ConfiguredInputWindows(std::move(inputWindows)),
           MaxLoadedSegments(maxLoadedSegments),
-          Slots(ConfiguredInputWindows.size()) {
+          Slots(ConfiguredInputWindows.size()),
+          Training(training),
+          HistoricalRecords(training),
+          History(ConfiguredInputWindows.empty() ? 1 : std::ranges::max(ConfiguredInputWindows)) {
         if (MaxLoadedSegments == 0) {
             throw std::invalid_argument("At least one half-hour segment must be allowed to load.");
         }
 
         for (std::size_t i = 0; i < Slots.size(); ++i) {
             if (Core::IsSupportedInputWindow(ConfiguredInputWindows[i]) == false) {
-                throw std::invalid_argument(std::format("Unsupported input window length: {}", ConfiguredInputWindows[i]));
+                throw std::invalid_argument(
+                    std::format("Unsupported input window length: {}", ConfiguredInputWindows[i]));
             }
 
             Slots[i].InputWindowSeconds = ConfiguredInputWindows[i];
         }
     }
 
-    const std::vector<std::size_t>& PredictionExperiment::InputWindows() const {
-        return ConfiguredInputWindows;
-    }
+    const std::vector<std::size_t>& PredictionExperiment::InputWindows() const { return ConfiguredInputWindows; }
 
     // === PREDICTION (prediction thread) === //
 
@@ -76,22 +79,38 @@ namespace Runtime {
         }
     }
 
-    std::vector<PredictionExperiment::EvaluationRow> PredictionExperiment::RunSnapshot(const LiveInputWindow::Snapshot& snapshot) {
-        const std::optional<std::size_t> lastSecond = GetSecondsSinceMarketOpen(snapshot.LastTimestampMs);
+    std::vector<PredictionExperiment::EvaluationRow>
+    PredictionExperiment::RunSnapshot(const LiveInputWindow::Snapshot& snapshot) {
+        const auto forecasts = Predict(snapshot.Records, snapshot.LastTimestampMs);
+        std::vector<EvaluationRow> rows(forecasts.size());
+        for (std::size_t w = 0; w < rows.size(); ++w) {
+            for (std::size_t i = 0; i < forecasts[w].size(); ++i) {
+                if (forecasts[w][i])
+                    rows[w][i] = PredictionAnalytics::Evaluate(forecasts[w][i]->Forecast, snapshot.Future);
+            }
+        }
+        LogComparison(snapshot, rows);
+        return rows;
+    }
 
+    std::vector<PredictionExperiment::ForecastRow>
+    PredictionExperiment::Predict(std::span<const Core::MLRecord> inputs, std::int64_t anchor) {
+        const auto lastSecond = GetSecondsSinceMarketOpen(anchor);
         // Keep the input anchor and its entire future inside the regular session.
         if (lastSecond.has_value() == false || *lastSecond + FORECAST_HORIZON_SECONDS >= SESSION_SECONDS) {
             return {};
         }
 
-        std::vector<EvaluationRow> rows(Slots.size());
+        std::vector<ForecastRow> rows(Slots.size());
+        ForecastStatus.clear();
 
         for (std::size_t i = 0; i < Slots.size(); ++i) {
             WindowSlot& slot = Slots[i];
 
             // Skipped until the window no longer reaches back into pre-market seconds.
-            const std::optional<std::size_t> windowStart = GetWindowStartSecond(*lastSecond, slot.InputWindowSeconds);
-            if (windowStart.has_value() == false) {
+            const std::optional<std::size_t> windowStart =
+                GetWindowStartSecond(*lastSecond, slot.InputWindowSeconds);
+            if (!windowStart || inputs.size() < slot.InputWindowSeconds) {
                 continue;
             }
 
@@ -104,14 +123,21 @@ namespace Runtime {
 
             // One configuration failing (bad file, unexpected data) should not stop the others.
             try {
-                rows[i] = RunWindow(slot, snapshot);
-            }
-            catch (const std::exception& error) {
+                const auto start = std::chrono::steady_clock::now();
+                rows[i] = RunWindow(slot, inputs, anchor);
+                if (Output) {
+                    const auto ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                    WriteEvent({{"event","performance"},{"forecast_ms",ms}},slot.InputWindowSeconds,anchor);
+                }
+                if (const auto& summary = rows[i].back()) {
+                    if (!ForecastStatus.empty()) ForecastStatus += "  |  ";
+                    ForecastStatus += std::format("{}s: {:+.4f}",slot.InputWindowSeconds,summary->Forecast.CumulativeChanges.front());
+                }
+            } catch (const std::exception& error) {
+                if (Output) throw;
                 Logger::Error(std::format("{}s input prediction failed: {}", slot.InputWindowSeconds, error.what()), true);
             }
         }
-
-        LogComparison(snapshot, rows);
 
         return rows;
     }
@@ -125,7 +151,7 @@ namespace Runtime {
         slot.CenteredSegment = currentSegment;
 
         if (slot.Index == nullptr) {
-            slot.Index = std::make_unique<Core::SessionMultiIndex>(slot.InputWindowSeconds);
+            slot.Index = std::make_unique<Core::SessionMultiIndex>(slot.InputWindowSeconds, Training);
         }
 
         const std::vector<std::size_t> previouslyLoaded = slot.Index->LoadedSegments();
@@ -135,6 +161,9 @@ namespace Runtime {
 
         const std::vector<std::size_t> loaded = slot.Index->LoadedSegments();
 
+        if (Training && loaded.size() != Core::SessionMultiIndex::SelectSegments(currentSegment,MaxLoadedSegments).size())
+            throw std::runtime_error(std::format("Missing or incompatible {}s segment around {}. Generate indexes for {}.",
+                slot.InputWindowSeconds, SegmentStartLabel(currentSegment), Training->Identity));
         if (loaded.empty()) {
             Logger::Warning(std::format(
                 "No index segments are available for the {}s input window around {}; that configuration is skipped.",
@@ -160,32 +189,30 @@ namespace Runtime {
         }
     }
 
-    PredictionExperiment::EvaluationRow PredictionExperiment::RunWindow(WindowSlot& slot, const LiveInputWindow::Snapshot& snapshot) {
+    PredictionExperiment::ForecastRow PredictionExperiment::RunWindow(WindowSlot& slot, std::span<const Core::MLRecord> inputs, std::int64_t anchor) {
         const std::size_t inputWindowSeconds = slot.InputWindowSeconds;
-        EvaluationRow row{};
+        ForecastRow row{};
 
         const std::span<const Core::MLRecord> queryWindow = Core::LatestInputWindow(
-            std::span<const Core::MLRecord>(snapshot.Records),
+            inputs,
             inputWindowSeconds
         );
 
         // Each segment splits the raw window into |MidDelta| (normalized) and sign(MidDelta) queries.
         // The results are already the nearest across every segment, ranked separately per sub-index.
-        const Core::HalfHourMultiIndex::MultiQueryResult results = slot.Index->Query(queryWindow, MAX_QUERY_RESULTS);
+        const Core::HalfHourMultiIndex::MultiQueryResult results =
+            slot.Index->Query(queryWindow, MAX_QUERY_RESULTS);
 
-        const std::vector<HistoricalMatch> magnitudeMatches =
-            CollectHistoricalMatches(results.MagnitudeResults, inputWindowSeconds, MatchWeight, "magnitude");
+        const std::vector<HistoricalMatch> magnitudeMatches = CollectHistoricalMatches(
+            results.MagnitudeResults, inputWindowSeconds, MatchWeight, "magnitude", anchor);
 
-        const std::vector<HistoricalMatch> directionMatches =
-            CollectHistoricalMatches(results.DirectionResults, inputWindowSeconds, DirectionMatchWeight, "direction");
+        const std::vector<HistoricalMatch> directionMatches = CollectHistoricalMatches(
+            results.DirectionResults, inputWindowSeconds, DirectionMatchWeight, "direction", anchor);
 
         if (magnitudeMatches.empty() || directionMatches.empty()) {
             Logger::Warning(std::format(
                 "{}s input: not enough historical matches with a full future ({} magnitude, {} direction).",
-                inputWindowSeconds,
-                magnitudeMatches.size(),
-                directionMatches.size()
-            ));
+                inputWindowSeconds, magnitudeMatches.size(), directionMatches.size()));
             return row;
         }
 
@@ -193,30 +220,39 @@ namespace Runtime {
         for (std::size_t i = 0; i < PREDICTION_MATCH_COUNTS.size(); ++i) {
             const std::size_t matchCount = PREDICTION_MATCH_COUNTS[i];
 
-            const ForecastSummary summary = BuildForecast(
-                std::span<const HistoricalMatch>(magnitudeMatches).first(std::min(matchCount, magnitudeMatches.size())),
-                std::span<const HistoricalMatch>(directionMatches).first(std::min(matchCount, directionMatches.size())),
-                snapshot.LastTimestampMs
-            );
+            const ForecastSummary summary = BuildForecast(std::span<const HistoricalMatch>(magnitudeMatches)
+                                                              .first(std::min(matchCount, magnitudeMatches.size())),
+                                                          std::span<const HistoricalMatch>(directionMatches)
+                                                              .first(std::min(matchCount, directionMatches.size())),
+                                                          anchor);
 
-            LogForecast(summary, inputWindowSeconds, matchCount);
-            row[i] = PredictionAnalytics::Evaluate(summary.Forecast, snapshot.Future);
-            LogReport(*row[i], inputWindowSeconds, matchCount);
+            if (!Output)
+                LogForecast(summary, inputWindowSeconds, matchCount);
+            row[i] = summary;
+            if (Output)
+                WriteEvent({{"event", "forecast"},
+                            {"match_cap", matchCount},
+                            {"signed", summary.Forecast.CumulativeChanges},
+                            {"magnitude", summary.ExpectedMagnitudes},
+                            {"agreement", summary.DirectionAgreement},
+                            {"magnitude_matches", summary.MagnitudeMatches},
+                            {"direction_matches", summary.DirectionMatches},
+                            {"effective_magnitude", summary.MagnitudeEffectiveMatches},
+                            {"effective_direction", summary.DirectionEffectiveMatches}},
+                           inputWindowSeconds, anchor);
         }
 
         return row;
     }
 
     std::vector<HistoricalMatch> PredictionExperiment::CollectHistoricalMatches(
-        const std::vector<Core::HalfHourIndex::QueryResult>& results,
-        const std::size_t inputWindowSeconds,
-        double (*weightFunction)(float),
-        const std::string_view label
-    ) {
+        const std::vector<Core::HalfHourIndex::QueryResult>& results, const std::size_t inputWindowSeconds,
+        double (*weightFunction)(float), const std::string_view label, const std::int64_t anchor) {
         std::vector<HistoricalMatch> matches{};
         matches.reserve(MAX_PREDICTION_MATCHES);
 
         std::string distances{};
+        nlohmann::json originsJson = nlohmann::json::array();
 
         // Diagnostics: where the selected matches came from.
         std::array<std::size_t, Core::SessionMultiIndex::SEGMENT_COUNT> segmentOrigins{};
@@ -250,54 +286,143 @@ namespace Runtime {
             }
 
             matches.push_back(match);
+            if (Output) {
+                originsJson.push_back(
+                    {{"day", std::string(result.TradingDayId.begin(), result.TradingDayId.end())},
+                     {"record", result.RecordIndex},
+                     {"distance", result.Distance},
+                     {"rms", std::sqrt(result.Distance / Core::InputVectorDimension(inputWindowSeconds))}});
+                continue;
+            }
             distances += std::format("{}{:.4f}", distances.empty() ? "" : ", ", result.Distance);
 
             // Each segment's index holds the windows that start inside it, so the start names the segment.
-            ++segmentOrigins[std::min(
-                static_cast<std::size_t>(result.RecordIndex) / SECONDS_PER_SEGMENT,
-                Core::SessionMultiIndex::SEGMENT_COUNT - 1
-            )];
+            ++segmentOrigins[std::min(static_cast<std::size_t>(result.RecordIndex) / SECONDS_PER_SEGMENT,
+                                      Core::SessionMultiIndex::SEGMENT_COUNT - 1)];
             tradingDays.insert(result.TradingDayId);
         }
 
-        Logger::Info(std::format("{}s input ({}): {} usable match distances [{}]", inputWindowSeconds, label, matches.size(), distances));
+        if (Output) {
+            WriteEvent({{"event", "matches"}, {"feature", label}, {"neighbors", originsJson}}, inputWindowSeconds,
+                       anchor);
+            return matches;
+        }
+        Logger::Info(std::format("{}s input ({}): {} usable match distances [{}]", inputWindowSeconds, label,
+                                 matches.size(), distances));
 
         std::string origins{};
         for (std::size_t segment = 0; segment < segmentOrigins.size(); ++segment) {
             if (segmentOrigins[segment] > 0) {
-                origins += std::format("{}{}:{}", origins.empty() ? "" : " ", SegmentStartLabel(segment), segmentOrigins[segment]);
+                origins += std::format("{}{}:{}", origins.empty() ? "" : " ", SegmentStartLabel(segment),
+                                       segmentOrigins[segment]);
             }
         }
 
-        Logger::Info(std::format(
-            "{}s input ({}): match origins by segment [{}] across {} trading days",
-            inputWindowSeconds,
-            label,
-            origins,
-            tradingDays.size()
-        ));
+        Logger::Info(std::format("{}s input ({}): match origins by segment [{}] across {} trading days",
+                                 inputWindowSeconds, label, origins, tradingDays.size()));
 
         return matches;
     }
 
-    // === LOGGING === //
-
-    void PredictionExperiment::LogReport(
-        const PredictionEvaluationReport& report,
-        const std::size_t inputWindowSeconds,
-        const std::size_t matchCount
-    ) {
-        Logger::Info(
-            std::format("{}\n{}", ConfigurationLabel(inputWindowSeconds, matchCount), PredictionAnalytics::FormatReport(report)),
-            true
-        );
+    void PredictionExperiment::SetOutput(std::ostream& output, std::string mode, std::string date) {
+        Output = &output;
+        Mode = std::move(mode);
+        Date = std::move(date);
     }
 
-    void PredictionExperiment::LogForecast(
-        const ForecastSummary& summary,
-        const std::size_t inputWindowSeconds,
-        const std::size_t matchCount
-    ) {
+    void PredictionExperiment::WriteEvent(nlohmann::json event, std::size_t window, std::int64_t anchor) {
+        event.update({{"anchor_ms", anchor},
+                      {"date", Date},
+                      {"mode", Mode},
+                      {"source", Mode == "offline" ? "dukascopy" : "webull"},
+                      {"input_seconds", window},
+                      {"bucket_seconds", Core::BucketDuration(window)},
+                      {"dimension", Core::InputVectorDimension(window)},
+                      {"half_life_seconds", Core::DirectionHalfLife(window)},
+                      {"average_weight", Core::AVERAGE_DIRECTION_WEIGHT},
+                      {"segments", MaxLoadedSegments},
+                      {"horizons", PredictionEvaluationHorizons}});
+        if (const auto* corpus = Training) {
+            event["training_before"] = corpus->Cutoff;
+            event["dataset"] = corpus->Identity;
+        }
+        *Output << event.dump() << '\n';
+        if (!*Output)
+            throw std::runtime_error("Failed to write runtime log");
+    }
+
+    void PredictionExperiment::Score(PendingForecast& pending) {
+        // Fill only absent timestamps as unobserved when a feed gap or stop cuts the future short.
+        while (pending.Future.size() < PredictionEvaluationWindow) {
+            const auto time = pending.Anchor + static_cast<std::int64_t>(pending.Future.size() + 1) * 1000;
+            pending.Future.push_back({{}, time, false});
+        }
+        for (std::size_t w = 0; w < pending.Rows.size(); ++w) {
+            for (std::size_t i = 0; i < pending.Rows[w].size(); ++i) {
+                if (!pending.Rows[w][i])
+                    continue;
+                const auto report = PredictionAnalytics::Evaluate(pending.Rows[w][i]->Forecast, pending.Future);
+                if (!Output)
+                    continue;
+                nlohmann::json outcomes = nlohmann::json::array();
+                for (const auto& h : report.Horizons) {
+                    nlohmann::json item{{"seconds", h.HorizonSeconds},
+                                        {"observed", h.ObservedSeconds},
+                                        {"predicted", h.PredictedChange},
+                                        {"forecast_zero", h.PredictedChange == 0},
+                                        {"actual", nullptr},
+                                        {"classification", "INCOMPLETE"}};
+                    if (h.ActualChange) {
+                        item.update({{"actual", *h.ActualChange},
+                                     {"actual_stationary", *h.ActualChange == 0},
+                                     {"abs_error", std::abs(*h.ActualChange - h.PredictedChange)},
+                                     {"zero_baseline", std::abs(*h.ActualChange)},
+                                     {"classification",
+                                      PredictionAnalytics::DirectionResult(h.PredictedChange, *h.ActualChange)}});
+                    }
+                    outcomes.push_back(std::move(item));
+                }
+                WriteEvent(
+                    {{"event", "evaluation"}, {"match_cap", PREDICTION_MATCH_COUNTS[i]}, {"outcomes", outcomes}},
+                    ConfiguredInputWindows[w], pending.Anchor);
+            }
+        }
+    }
+
+    void PredictionExperiment::ResetSession() {
+        for (auto& pending : Pending)
+            Score(pending);
+        Pending.clear();
+        History.Clear();
+        PreviousSecond.reset();
+        ForecastStatus.clear();
+    }
+
+    std::size_t PredictionExperiment::Observe(LiveRecord record) {
+        const auto second = record.TimestampMs / 1000;
+        record.TimestampMs = second * 1000;
+        if (PreviousSecond && second != *PreviousSecond + 1)
+            ResetSession();
+        PreviousSecond = second;
+        for (auto& pending : Pending)
+            pending.Future.push_back(record);
+        if (!Pending.empty() && Pending.front().Future.size() == PredictionEvaluationWindow) {
+            Score(Pending.front());
+            Pending.pop_front();
+        }
+        const auto size = History.Push(record);
+        if (second % 5 == 0) {
+            auto rows = Predict(History.LatestInputs(), record.TimestampMs);
+            if (!rows.empty())
+                Pending.push_back({record.TimestampMs, std::move(rows), {}});
+        }
+        return size;
+    }
+
+    // === LOGGING === //
+
+    void PredictionExperiment::LogForecast(const ForecastSummary& summary, const std::size_t inputWindowSeconds,
+                                           const std::size_t matchCount) {
         std::string message = std::format(
             "{}: magnitude {} matches ({:.2f} effective), direction {} matches ({:.2f} effective)\n  {:<8}{:>14}{:>14}{:>12}",
             ConfigurationLabel(inputWindowSeconds, matchCount),

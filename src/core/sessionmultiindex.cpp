@@ -14,8 +14,8 @@
 
 namespace Core {
 
-    SessionMultiIndex::SessionMultiIndex(const std::size_t inputWindowSeconds)
-        : _inputWindowSeconds(inputWindowSeconds) {
+    SessionMultiIndex::SessionMultiIndex(const std::size_t inputWindowSeconds, const TrainingCorpus* training)
+        : _inputWindowSeconds(inputWindowSeconds), Training(training) {
     }
 
     std::vector<std::size_t> SessionMultiIndex::SelectSegments(const std::size_t currentSegment, const std::size_t maxSegments) {
@@ -67,7 +67,7 @@ namespace Core {
             const std::size_t segmentStartSecond = segment * SECONDS_PER_SEGMENT;
 
             // Must check before constructing: a missing sub-index would otherwise be created empty and saved on destruction.
-            if (HalfHourMultiIndex::FilesExist(segmentStartSecond, _inputWindowSeconds) == false) {
+            if (HalfHourMultiIndex::FilesExist(segmentStartSecond, _inputWindowSeconds, Training) == false) {
                 Logger::Warning(std::format(
                     "No complete index files for the {}s input window in segment {}; that segment is skipped.",
                     _inputWindowSeconds,
@@ -78,7 +78,10 @@ namespace Core {
             }
 
             try {
-                _segments[segment] = std::make_unique<HalfHourMultiIndex>(segmentStartSecond, _inputWindowSeconds);
+                _segments[segment] = std::make_unique<HalfHourMultiIndex>(segmentStartSecond, _inputWindowSeconds, Training);
+            }
+            catch (const std::bad_alloc&) {
+                throw std::runtime_error("Insufficient memory to load indexes. Select fewer configurations or segments.");
             }
             catch (const std::exception &error) {
                 Logger::Error(

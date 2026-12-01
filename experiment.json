@@ -1,0 +1,7 @@
+{
+  "training_before": "2026-11-24",
+  "dates": ["2026-11-24", "2026-11-25", "2026-11-30"],
+  "input_seconds": [60],
+  "segments": 1,
+  "max_configurations": 5
+}

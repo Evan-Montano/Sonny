@@ -12,6 +12,8 @@
 #include "predictionanalytics.hpp"
 
 #include <array>
+#include <ostream>
+#include <nlohmann/json.hpp>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -40,19 +42,9 @@ namespace Runtime {
     inline constexpr std::size_t MAX_QUERY_RESULTS = 128;
 
     /**
-     * @brief Side-by-side comparison of forecast configurations while the engine is being tuned.
-     *
-     * Each active input window (see Core::ActiveInputWindows) has its own indexes. Every match count
-     * is evaluated immediately against the snapshot's separate held-out future. Windows are never
-     * mixed: every window is searched, ranked, and forecast on its own.
-     *
-     * A window is searched across the half-hour segments nearest the current time of day. The
-     * runtime defaults to one segment per window when all input windows are active, and uses
-     * Core::MAX_LOADED_SEGMENTS for a single active window. Segments only supply candidates; one
-     * forecast per window and match count is built from the nearest matches overall.
-     *
-     * Preload and RunSnapshot run on the prediction thread. The stream thread only fills the
-     * rolling buffer; later quotes cannot alter an evaluation's captured inputs or outcomes.
+     * @brief Searches each selected resolution at a common market-time cadence and retains
+     * finalized predictions until their subsequent observations arrive. All engine state
+     * belongs to the operation thread. Live callbacks enqueue records for that thread.
      */
     class PredictionExperiment {
     public:
@@ -77,7 +69,8 @@ namespace Runtime {
          */
         explicit PredictionExperiment(
             std::vector<std::size_t> inputWindows = Core::ActiveInputWindows(),
-            std::size_t maxLoadedSegments = Core::DEFAULT_ACTIVE_MAX_LOADED_SEGMENTS
+            std::size_t maxLoadedSegments = Core::DEFAULT_ACTIVE_MAX_LOADED_SEGMENTS,
+            const Core::TrainingCorpus* training = nullptr
         );
 
         // METHODS
@@ -110,6 +103,12 @@ namespace Runtime {
          */
         std::vector<EvaluationRow> RunSnapshot(const LiveInputWindow::Snapshot& snapshot);
 
+        /** @brief Consume a finalized second and mature forecasts in chronological order. */
+        std::size_t Observe(LiveRecord record);
+        void ResetSession();
+        const std::string& LatestForecast() const { return ForecastStatus; }
+        void SetOutput(std::ostream& output, std::string mode, std::string date);
+
     private:
         // TYPES
 
@@ -136,7 +135,20 @@ namespace Runtime {
             std::unique_ptr<Core::SessionMultiIndex> Index;
         };
 
+        using ForecastRow = std::array<std::optional<ForecastSummary>, PREDICTION_MATCH_COUNTS.size()>;
+
+        /** @brief Finalized forecasts at one anchor and only the subsequent seconds received so far. */
+        struct PendingForecast {
+            // MEMBERS
+            std::int64_t Anchor;
+            std::vector<ForecastRow> Rows;
+            std::vector<LiveRecord> Future;
+        };
+
         // METHODS
+        std::vector<ForecastRow> Predict(std::span<const Core::MLRecord> inputs, std::int64_t anchor);
+        void Score(PendingForecast& pending);
+        void WriteEvent(nlohmann::json event, std::size_t window, std::int64_t anchor);
 
         /**
          * @brief Make sure slot.Index holds the segments nearest currentSegment, up to the limit, with
@@ -147,7 +159,7 @@ namespace Runtime {
         /**
          * @brief Query one input window and evaluate each forecast against the captured future.
          */
-        EvaluationRow RunWindow(WindowSlot& slot, const LiveInputWindow::Snapshot& snapshot);
+        ForecastRow RunWindow(WindowSlot& slot, std::span<const Core::MLRecord> inputs, std::int64_t anchor);
 
         /**
          * @brief Turn one sub-index's consolidated results into matches with a full future, nearest first,
@@ -163,16 +175,7 @@ namespace Runtime {
             const std::vector<Core::HalfHourIndex::QueryResult>& results,
             std::size_t inputWindowSeconds,
             double (*weightFunction)(float),
-            std::string_view label
-        );
-
-        /**
-         * @brief Log one immediately evaluated configuration.
-         */
-        static void LogReport(
-            const PredictionEvaluationReport& report,
-            std::size_t inputWindowSeconds,
-            std::size_t matchCount
+            std::string_view label, std::int64_t anchor
         );
 
         /**
@@ -209,7 +212,15 @@ namespace Runtime {
         /**
          * @brief Source of the futures that follow each historical match.
          */
+        const Core::TrainingCorpus* Training;
         HistoricalRecordStore HistoricalRecords;
+        LiveInputWindow History;
+        std::deque<PendingForecast> Pending;
+        std::optional<std::int64_t> PreviousSecond;
+        std::ostream* Output{};
+        std::string Mode;
+        std::string Date;
+        std::string ForecastStatus;
     };
 
 }

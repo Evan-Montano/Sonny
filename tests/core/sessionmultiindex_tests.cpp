@@ -173,7 +173,7 @@ TEST(InputWindowSelectionTests, SingleWindowModeRejectsAnUnconfiguredWindow) {
 }
 
 TEST(InputWindowSelectionTests, AllWindowsModeSelectsEveryConfiguredWindowInOrder) {
-    const std::vector<std::size_t> expected{20, 30, 45, 120};
+    const std::vector<std::size_t> expected{60, 120, 180, 300, 600};
 
     // The selected window is ignored while every window runs.
     EXPECT_EQ(Core::SelectInputWindows(true, Core::INPUT_WINDOW_CONFIGURATIONS.back()), expected);

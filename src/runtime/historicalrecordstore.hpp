@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Core { class TrainingCorpus; }
+
 namespace Runtime {
 
     /**
@@ -19,6 +21,9 @@ namespace Runtime {
      */
     class HistoricalRecordStore {
     public:
+        // CONSTRUCTOR
+        explicit HistoricalRecordStore(const Core::TrainingCorpus* training = nullptr) : Training(training) {}
+
         // METHODS
 
         /**
@@ -44,6 +49,7 @@ namespace Runtime {
         /**
          * @brief Loaded days keyed by "yyyy-mm-dd".
          */
+        const Core::TrainingCorpus* Training;
         std::unordered_map<std::string, std::vector<Core::MLRecord>> Cache;
     };
 

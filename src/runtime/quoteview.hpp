@@ -58,6 +58,8 @@ namespace Runtime {
          * @brief Records currently held by the live input window.
          */
         std::size_t WindowSize = 0;
+        std::size_t InputCapacity = 0;
+        std::string ForecastStatus;
 
         /**
          * @brief (Unix second, midpoint change) pairs covering the last MAX_INPUT_WINDOW_SECONDS.

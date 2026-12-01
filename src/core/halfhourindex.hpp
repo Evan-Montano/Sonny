@@ -14,6 +14,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,7 @@
 class HalfHourIndex_Test;
 
 namespace Core {
+    class TrainingCorpus;
 
     /**
      * @brief This class represents a single faiss index structure with abilities for load/store and APIs for ANN queries.
@@ -65,7 +67,7 @@ namespace Core {
          * @brief Vector of window metadata. The index represents the faiss ID.
          * 
          */
-        std::vector<WindowLocation> _windowLocations{};
+        std::shared_ptr<std::vector<WindowLocation>> _windowLocations = std::make_shared<std::vector<WindowLocation>>();
 
         /**
          * @brief Underlying FAISS index, sized for this input window.
@@ -83,6 +85,11 @@ namespace Core {
          * 
          */
         NormalizationParameters _normalizationParameters{};
+
+        bool LocationsInterned = false;
+
+        // METHODS
+        void DetachLocations();
 
     private:
         // MEMBERS
@@ -128,6 +135,7 @@ namespace Core {
          * 
          */
         std::optional<std::string_view> _indexType{std::nullopt};
+        bool VerifyPayload{};
 
         // METHODS
 
@@ -139,6 +147,8 @@ namespace Core {
          */
         static std::string GetHalfHourName(std::size_t numOfSeconds);
 
+        std::string PayloadIdentity() const;
+
         /**
          * @brief Gets the file path of the appropraite index file based on the number of minutes passed since market start.
          * 
@@ -148,7 +158,8 @@ namespace Core {
         static std::filesystem::path GetIndexPath(
             std::size_t numOfSeconds,
             std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
         /**
@@ -160,7 +171,8 @@ namespace Core {
         static std::filesystem::path GetMetadataPath(
             std::size_t numOfSeconds,
             std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
         /**
@@ -198,7 +210,8 @@ namespace Core {
         static std::filesystem::path GetNormalizationPath(
             std::size_t numOfSeconds,
             std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
         /**
@@ -232,7 +245,8 @@ namespace Core {
             const std::filesystem::path indexPath,
             const std::filesystem::path metadataPath,
             std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
     public:
@@ -248,7 +262,8 @@ namespace Core {
         HalfHourIndex(
             const std::size_t &numOfSeconds,
             std::size_t inputWindowSeconds,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
         // DESTRUCTOR
@@ -285,7 +300,7 @@ namespace Core {
          * @param recordOffset 
          */
         virtual void AddVectorsToIndex(
-            const std::span<Core::MLRecord> &normalizedMLSpan,
+            const std::span<const Core::MLRecord> &normalizedMLSpan,
             const std::filesystem::path &recFilePath,
             const std::size_t recordOffset
         ) = 0;
@@ -315,7 +330,8 @@ namespace Core {
         static bool FilesExist(
             std::size_t numOfSeconds,
             std::size_t inputWindowSeconds,
-            std::optional<std::string_view> indexType = std::nullopt
+            std::optional<std::string_view> indexType = std::nullopt,
+            const TrainingCorpus* training = nullptr
         );
 
         /**
@@ -326,7 +342,8 @@ namespace Core {
         static void DeleteFiles(
             std::size_t numOfSeconds,
             std::size_t inputWindowSeconds,
-            std::optional<std::string_view> indexType
+            std::optional<std::string_view> indexType,
+            const TrainingCorpus* training = nullptr
         );
 
         /**

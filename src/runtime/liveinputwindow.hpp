@@ -51,7 +51,11 @@ namespace Runtime {
             std::array<LiveRecord, PredictionEvaluationWindow> Future{};
         };
 
+        // CONSTRUCTOR
+        explicit LiveInputWindow(std::size_t capacity = CAPACITY) : Capacity(capacity) {}
+
         // METHODS
+        std::vector<Core::MLRecord> LatestInputs();
 
         /**
          * @brief Append the next second, dropping the oldest once the window is full.
@@ -81,6 +85,7 @@ namespace Runtime {
         /**
          * @brief Guards every member below; shared between the stream and prediction threads.
          */
+        const std::size_t Capacity;
         std::mutex Mutex;
 
         /**

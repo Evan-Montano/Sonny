@@ -22,9 +22,10 @@ namespace Runtime {
             return 0;
         }
 
-        const char* DirectionResult(double predicted, double actual) {
-            return Direction(predicted) == Direction(actual) ? "HIT" : "MISS";
-        }
+    }
+
+    const char* PredictionAnalytics::DirectionResult(double predicted, double actual) {
+        return Direction(predicted) == Direction(actual) ? "HIT" : "MISS";
     }
 
     // ========== PREDICTION ANALYTICS ========== //

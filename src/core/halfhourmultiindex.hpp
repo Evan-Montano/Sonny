@@ -31,7 +31,7 @@ namespace Core {
         public:
             // CONSTRUCTORS
 
-            HalfHourIndex_Magnitude(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds);
+            HalfHourIndex_Magnitude(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
             // METHODS
 
@@ -45,7 +45,7 @@ namespace Core {
             * @param recordOffset 
             */
             void AddVectorsToIndex(
-                const std::span<Core::MLRecord> &segment,
+                const std::span<const Core::MLRecord> &segment,
                 const std::filesystem::path &recFilePath,
                 const std::size_t recordOffset
             ) override;
@@ -74,7 +74,7 @@ namespace Core {
         public:
             // CONSTRUCTORS
 
-            HalfHourIndex_Direction(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds);
+            HalfHourIndex_Direction(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
             // METHODS
 
@@ -88,7 +88,7 @@ namespace Core {
             * @param recordOffset 
             */
             void AddVectorsToIndex(
-                const std::span<Core::MLRecord> &normalizedMLSpan,
+                const std::span<const Core::MLRecord> &normalizedMLSpan,
                 const std::filesystem::path &recFilePath,
                 const std::size_t recordOffset
             ) override;
@@ -142,7 +142,7 @@ namespace Core {
          * @brief Loads a half-hour index for a specific input-window configuration: the magnitude and
          * direction sub-indexes.
          */
-        HalfHourMultiIndex(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds);
+        HalfHourMultiIndex(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
         // MEMBERS
 
@@ -183,7 +183,7 @@ namespace Core {
          * @param recordOffset 
          */
         void AddVectorsToIndex(
-            const std::span<Core::MLRecord> &segment,
+            const std::span<const Core::MLRecord> &segment,
             const std::filesystem::path &recFilePath,
             const std::size_t recordOffset
         );
@@ -216,13 +216,13 @@ namespace Core {
          * @param inputWindowSeconds Input window configuration the indexes were built for.
          * @return true if every required file is present.
          */
-        static bool FilesExist(std::size_t numOfSeconds, std::size_t inputWindowSeconds);
+        static bool FilesExist(std::size_t numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
         /**
          * @brief Deletes both sub-indexes of a segment so they can be rebuilt from scratch.
          * @throws std::filesystem::filesystem_error If cleanup fails; do not construct a replacement.
          */
-        static void DeleteFiles(std::size_t numOfSeconds, std::size_t inputWindowSeconds);
+        static void DeleteFiles(std::size_t numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
 
     };
 
