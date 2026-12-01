@@ -6,6 +6,7 @@
 #include "../common/logger.hpp"
 #include "../core/setup.hpp"
 #include "../runtime/runtime.hpp"
+#include "ftxui/dom/elements.hpp"
 
 #include <ftxui/dom/direction.hpp>
 #include <ftxui/ftxui.hpp>
@@ -211,6 +212,55 @@ public:
         return instance;
     }
 
+    Element OrangeTabbyIcon() {
+        // 5x4 sprite; occupies five columns and two terminal rows.
+        static constexpr const char* pixels[] = {
+            "10001",
+            "13231",
+            "15151",
+            "04340",
+        };
+
+        static const Color palette[] = {
+            Color::Default,           // 0: transparent
+            Color::RGB(255, 148, 40), // 1: orange fur
+            Color::RGB(177, 70, 20),  // 2: tabby stripes
+            Color::RGB(246, 137, 142),// 3: ears and nose
+            Color::RGB(255, 220, 166),// 4: cream muzzle
+            Color::RGB(65, 35, 22),   // 5: eyes and mouth
+        };
+
+        Elements rows;
+        for (int y = 0; y < 4; y += 2) {
+            Elements row;
+            for (int x = 0; x < 5; ++x) {
+                const int top = pixels[y][x] - '0';
+                const int bottom = pixels[y + 1][x] - '0';
+
+                if (top == 0 && bottom == 0) {
+                    row.push_back(text(" "));
+                } else if (top == 0) {
+                    row.push_back(text("▄") | color(palette[bottom]));
+                } else if (bottom == 0) {
+                    row.push_back(text("▀") | color(palette[top]));
+                } else {
+                    row.push_back(text("▀") | color(palette[top])
+                                            | bgcolor(palette[bottom]));
+                }
+            }
+            rows.push_back(hbox(std::move(row)));
+        }
+        return vbox(std::move(rows));
+    }
+
+    Element SonnyTitle() {
+        // Four pixel rows rendered in two terminal rows using half blocks.
+        return vbox({
+            text("▄█▀▀ ▄▀▀▄ █▄ █ █▄ █ ▀▄▄▀"),
+            text("▄▄█▀ ▀▄▄▀ █ ▀█ █ ▀█  ██ ")
+        });
+    }
+
     void RenderMenu() {
         this->MainMenuOptions.on_enter = [&] {
             switch (this->MainSelected) {
@@ -386,8 +436,16 @@ public:
                 main_view = window(text(title) | bold, vbox(std::move(menu_content)));
             }
 
+            // Application title and icon
+            auto title_box = hbox({
+                OrangeTabbyIcon(),
+                text("  "), // Horizontal spacing
+                SonnyTitle()
+            }) | center | size(HEIGHT, EQUAL, 2);
+            // end Application title and icon
+
             return vbox({
-                text("Sonny") | bold | center,
+                title_box,
                 main_view | flex,
                 // Console: exactly 12 terminal rows tall.
                 console_view->Render()
