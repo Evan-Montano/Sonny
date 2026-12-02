@@ -10,6 +10,38 @@
   "training_from": "2017-02-17",
   "indexes": [
     {
+      "half_hour_segments": 7,
+      "horizons": [
+        60,
+        120,
+        180,
+        300,
+        600,
+        900,
+        1800
+      ],
+      "magnitude_distance_epsilon": 1e-06,
+      "magnitude_distance_power": 2,
+      "match_caps": [
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128
+      ],
+      "name": "Day trader - 60min / 1min",
+      "query_results": 128,
+      "temporal_weighting": {
+        "average_weight": 1.3,
+        "half_life_seconds": 900,
+        "type": "exponential"
+      },
+      "window_seconds": 3600,
+      "resolution_seconds": 60
+    },
+    {
       "half_hour_segments": 5,
       "horizons": [
         1,
