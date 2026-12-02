@@ -54,20 +54,21 @@ namespace Runtime {
     std::optional<LiveInputWindow::Snapshot> LiveInputWindow::TakeSnapshotIfUpdated() {
         std::lock_guard lock(Mutex);
 
-        if (Capacity != CAPACITY || Records.size() < CAPACITY || Revision == SnapshotRevision) {
+        if (Capacity == Inputs || Records.size() < Capacity || Revision == SnapshotRevision) {
             return std::nullopt;
         }
 
         Snapshot snapshot{};
-        snapshot.Records.reserve(Core::LIVE_INPUT_WINDOW_SECONDS);
+        snapshot.Future.resize(Capacity - Inputs);
+        snapshot.Records.reserve(Inputs);
 
-        for (std::size_t i = 0; i < Core::LIVE_INPUT_WINDOW_SECONDS; ++i) {
+        for (std::size_t i = 0; i < Inputs; ++i) {
             snapshot.Records.push_back(Records[i].Record);
         }
 
-        snapshot.LastTimestampMs = Records[Core::LIVE_INPUT_WINDOW_SECONDS - 1].TimestampMs;
+        snapshot.LastTimestampMs = Records[Inputs - 1].TimestampMs;
         for (std::size_t i = 0; i < snapshot.Future.size(); ++i) {
-            snapshot.Future[i] = Records[Core::LIVE_INPUT_WINDOW_SECONDS + i];
+            snapshot.Future[i] = Records[Inputs + i];
         }
         SnapshotRevision = Revision;
 

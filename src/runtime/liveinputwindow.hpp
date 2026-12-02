@@ -28,9 +28,6 @@ namespace Runtime {
     public:
         // MEMBERS
 
-        /** @brief Input seconds plus the largest forecast horizon, retained in one rolling buffer. */
-        static constexpr std::size_t CAPACITY = Core::LIVE_INPUT_WINDOW_SECONDS + PredictionEvaluationWindow;
-
         /**
          * @brief Copy of a full window taken for one prediction cycle.
          */
@@ -48,11 +45,13 @@ namespace Runtime {
             std::int64_t LastTimestampMs{};
 
             /** @brief The immediately following seconds, including timestamps and observation flags. */
-            std::array<LiveRecord, PredictionEvaluationWindow> Future{};
+            std::vector<LiveRecord> Future{};
         };
 
         // CONSTRUCTOR
-        explicit LiveInputWindow(std::size_t capacity = CAPACITY) : Capacity(capacity) {}
+        explicit LiveInputWindow(std::size_t inputs, std::size_t future = 0) : Capacity(inputs + future), Inputs(inputs) {
+            if (!inputs || Capacity < inputs) throw std::invalid_argument("Invalid rolling window");
+        }
 
         // METHODS
         std::vector<Core::MLRecord> LatestInputs();
@@ -86,6 +85,7 @@ namespace Runtime {
          * @brief Guards every member below; shared between the stream and prediction threads.
          */
         const std::size_t Capacity;
+        const std::size_t Inputs;
         std::mutex Mutex;
 
         /**

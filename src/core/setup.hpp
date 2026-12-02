@@ -29,15 +29,6 @@ namespace Core {
         const long TOTAL_DAYS = END_DATE - BEGIN_DATE + 1;
 
         /**
-         * @brief When true, "Update Indexes" reuses complete magnitude/direction pairs and rebuilds
-         * missing or incomplete pairs. Set to false to rebuild every active input window from scratch
-         * after changing the source records, date range, vector construction, or temporal weights.
-         * Direction settings are validated, but completeness checks do not fingerprint source records.
-         */
-        inline constexpr bool REUSE_EXISTING_INDEXES = false;
-
-
-        /**
          * @brief Process including all setup steps: Corpus download, create vector files.
          * 
          */

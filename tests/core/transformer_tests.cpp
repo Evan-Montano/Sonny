@@ -94,11 +94,11 @@ TEST(NormalizationTests, FlattensConfiguredWindowIntoMidDeltaFeatures) {
         .MidDeltaStddev = 2.0
     };
 
-    const std::vector<Core::MLRecord> records(Core::DEFAULT_INPUT_WINDOW_SECONDS, Core::MLRecord{5.0f});
+    const std::vector<Core::MLRecord> records(60, Core::MLRecord{5.0f});
 
     const std::vector<float> query = Core::NormalizeRecordsToVector(records, parameters);
 
-    ASSERT_EQ(query.size(), Core::InputVectorDimension(Core::DEFAULT_INPUT_WINDOW_SECONDS));
+    ASSERT_EQ(query.size(), records.size());
 
     // (5 - 1) / 2 = 2 for every second; one feature per record.
     for (const float value : query) {

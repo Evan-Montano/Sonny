@@ -14,22 +14,22 @@
 
 namespace Core {
 
-    SessionMultiIndex::SessionMultiIndex(const std::size_t inputWindowSeconds, const TrainingCorpus* training)
-        : _inputWindowSeconds(inputWindowSeconds), Training(training) {
+    SessionMultiIndex::SessionMultiIndex(const IndexShape shape, const TrainingCorpus* training, SegmentCache* cache)
+        : Shape(shape), Cache(cache), Training(training) {
     }
 
-    std::vector<std::size_t> SessionMultiIndex::SelectSegments(const std::size_t currentSegment, const std::size_t maxSegments) {
-        const std::size_t count = std::min(maxSegments, SEGMENT_COUNT);
+    std::vector<std::size_t> SessionMultiIndex::SelectSegments(const std::size_t currentSegment, const std::size_t maxSegments, const std::size_t available) {
+        const std::size_t count = std::min(maxSegments, available);
         std::vector<std::size_t> segments{};
 
         if (count > 0) {
-            const std::size_t current = std::min(currentSegment, SEGMENT_COUNT - 1);
+            const std::size_t current = std::min(currentSegment, available - 1);
 
             // Centre the run on the current segment, then slide it back inside the session.
             const std::size_t segmentsBefore = (count - 1) / 2;
             const std::size_t first = std::min(
                 current > segmentsBefore ? current - segmentsBefore : std::size_t{0},
-                SEGMENT_COUNT - count
+                available - count
             );
 
             for (std::size_t segment = first; segment < first + count; ++segment) {
@@ -67,10 +67,10 @@ namespace Core {
             const std::size_t segmentStartSecond = segment * SECONDS_PER_SEGMENT;
 
             // Must check before constructing: a missing sub-index would otherwise be created empty and saved on destruction.
-            if (HalfHourMultiIndex::FilesExist(segmentStartSecond, _inputWindowSeconds, Training) == false) {
+            if (HalfHourMultiIndex::FilesExist(segmentStartSecond, Shape, Training) == false) {
                 Logger::Warning(std::format(
                     "No complete index files for the {}s input window in segment {}; that segment is skipped.",
-                    _inputWindowSeconds,
+                    Shape.WindowSeconds,
                     segment
                 ));
                 _unavailable[segment] = true;
@@ -78,14 +78,18 @@ namespace Core {
             }
 
             try {
-                _segments[segment] = std::make_unique<HalfHourMultiIndex>(segmentStartSecond, _inputWindowSeconds, Training);
+                if (Cache) _segments[segment] = (*Cache)[{Shape, segment}].lock();
+                if (!_segments[segment]) {
+                    _segments[segment] = std::make_shared<HalfHourMultiIndex>(segmentStartSecond, Shape, Training);
+                    if (Cache) (*Cache)[{Shape, segment}] = _segments[segment];
+                }
             }
             catch (const std::bad_alloc&) {
                 throw std::runtime_error("Insufficient memory to load indexes. Select fewer configurations or segments.");
             }
             catch (const std::exception &error) {
                 Logger::Error(
-                    std::format("Failed to load the {}s input index for segment {}: {}", _inputWindowSeconds, segment, error.what()),
+                    std::format("Failed to load the {}s input index for segment {}: {}", Shape.WindowSeconds, segment, error.what()),
                     true
                 );
                 _unavailable[segment] = true;
@@ -98,7 +102,7 @@ namespace Core {
     void SessionMultiIndex::UpdateMagnitudeDistanceScales() {
         std::vector<NormalizationParameters> loadedParameters{};
 
-        for (const std::unique_ptr<HalfHourMultiIndex> &segment : _segments) {
+        for (const std::shared_ptr<HalfHourMultiIndex> &segment : _segments) {
             if (segment != nullptr) {
                 loadedParameters.push_back(segment->GetNormalizationParameters());
             }
@@ -122,7 +126,7 @@ namespace Core {
                 Logger::Warning(std::format(
                     "The {}s input magnitude index for segment {} has no usable standard deviation; "
                     "its magnitude matches are left out.",
-                    _inputWindowSeconds,
+                    Shape.WindowSeconds,
                     segment
                 ));
             }

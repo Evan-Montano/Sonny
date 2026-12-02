@@ -4,6 +4,7 @@ add_executable(sonny_common_tests
     common/storage_tests.cpp
     dukascopy/failedrecordfiles_tests.cpp
     core/halfhourindex_tests.cpp
+    core/indexsettings_tests.cpp
     core/sessionmultiindex_tests.cpp
     core/transformer_tests.cpp
     client/webullstream_tests.cpp

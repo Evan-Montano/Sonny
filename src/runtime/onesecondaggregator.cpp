@@ -10,8 +10,8 @@ namespace Runtime {
 
     // ========== ONE SECOND AGGREGATOR ========== //
 
-    OneSecondAggregator::OneSecondAggregator(RecordCallback onRecord, ResetCallback onReset)
-        : OnRecord(std::move(onRecord)), OnReset(std::move(onReset)) {}
+    OneSecondAggregator::OneSecondAggregator(RecordCallback onRecord, ResetCallback onReset, std::int64_t maxCarriedSeconds)
+        : OnRecord(std::move(onRecord)), MaxCarriedSeconds(maxCarriedSeconds), OnReset(std::move(onReset)) {}
 
     std::int64_t OneSecondAggregator::SecondOf(const Client::WebullQuote& quote) {
         return quote.TimestampMs / 1000;
@@ -42,7 +42,7 @@ namespace Runtime {
         // A later second has started, so the active second is complete.
         const std::int64_t quietSeconds = quoteSecond - activeSecond - 1;
 
-        if (quietSeconds > MAX_CARRIED_FORWARD_SECONDS) {
+        if (quietSeconds > MaxCarriedSeconds) {
             ResetBaseline();
         }
         else {

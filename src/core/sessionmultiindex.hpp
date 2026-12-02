@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -33,21 +34,23 @@ namespace Core {
         /**
          * @brief Number of half-hour segments in the regular session (09:30-16:00 ET).
          */
-        static constexpr std::size_t SEGMENT_COUNT = 13;
+        static constexpr std::size_t SEGMENT_COUNT = Runtime::SESSION_SECONDS / Runtime::SECONDS_PER_SEGMENT;
 
         /**
          * @brief Number of session seconds covered by one segment.
          */
-        static constexpr std::size_t SECONDS_PER_SEGMENT = 1800;
+        static constexpr std::size_t SECONDS_PER_SEGMENT = Runtime::SECONDS_PER_SEGMENT;
+
+        using SegmentCache = std::map<std::pair<IndexShape, std::size_t>, std::weak_ptr<HalfHourMultiIndex>>;
 
         // CONSTRUCTOR
 
         /**
          * @brief Creates an index for the given input window with no segments loaded yet.
          *
-         * @param inputWindowSeconds Input window the indexes were built for.
+         * @param shape Input window the indexes were built for.
          */
-        explicit SessionMultiIndex(std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+        explicit SessionMultiIndex(IndexShape shape, const TrainingCorpus* training = nullptr, SegmentCache* cache = nullptr);
 
         // METHODS
 
@@ -63,7 +66,7 @@ namespace Core {
          * @param maxSegments Most segments to return; values above SEGMENT_COUNT behave as SEGMENT_COUNT.
          * @return The chosen segments in session order; empty when maxSegments is 0.
          */
-        static std::vector<std::size_t> SelectSegments(std::size_t currentSegment, std::size_t maxSegments);
+        static std::vector<std::size_t> SelectSegments(std::size_t currentSegment, std::size_t maxSegments, std::size_t available = SEGMENT_COUNT);
 
         /**
          * @brief Makes the held segments match the given list: releases the ones no longer listed,
@@ -155,13 +158,14 @@ namespace Core {
         /**
          * @brief Number of one-second records in each indexed window.
          */
-        std::size_t _inputWindowSeconds;
+        IndexShape Shape;
+        SegmentCache* Cache;
         const TrainingCorpus* Training;
 
         /**
          * @brief One entry per segment in session order; nullptr where the segment is unavailable.
          */
-        std::array<std::unique_ptr<HalfHourMultiIndex>, SEGMENT_COUNT> _segments{};
+        std::array<std::shared_ptr<HalfHourMultiIndex>, SEGMENT_COUNT> _segments{};
 
         /**
          * @brief Segments that were missing or failed to load, so they are not tried on every change.

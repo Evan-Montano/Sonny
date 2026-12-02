@@ -1,3 +1,4 @@
+#include "../indexfixtures.hpp"
 // halfhourindex_tests.cpp
 // Tests for HalfHourMultiIndex (and the HalfHourIndex base it builds on): pathing, the vectors each
 // sub-index stores, querying, persistence, and the input-window helpers in inputconfig.hpp.
@@ -41,7 +42,7 @@ class HalfHourIndex_Test : public ::testing::Test {
 protected:
     // MEMBERS
 
-    static constexpr std::size_t WINDOW = Core::INPUT_WINDOW_CONFIGURATIONS.front();
+    static constexpr std::size_t WINDOW = Fixtures::Windows.front();
     static constexpr std::size_t SEGMENT_START = 0;
 
     std::filesystem::path PreviousWorkingDirectory;
@@ -75,7 +76,7 @@ protected:
         const std::size_t window,
         const std::optional<std::string_view> type
     ) {
-        return Core::HalfHourIndex::GetIndexPath(second, window, type);
+        return Core::HalfHourIndex::GetIndexPath(second, Fixtures::Shape(window), type);
     }
 
     static std::filesystem::path MetadataPath(
@@ -83,7 +84,7 @@ protected:
         const std::size_t window,
         const std::optional<std::string_view> type
     ) {
-        return Core::HalfHourIndex::GetMetadataPath(second, window, type);
+        return Core::HalfHourIndex::GetMetadataPath(second, Fixtures::Shape(window), type);
     }
 
     static std::filesystem::path NormalizationPath(
@@ -91,7 +92,7 @@ protected:
         const std::size_t window,
         const std::optional<std::string_view> type
     ) {
-        return Core::HalfHourIndex::GetNormalizationPath(second, window, type);
+        return Core::HalfHourIndex::GetNormalizationPath(second, Fixtures::Shape(window), type);
     }
 
     static std::string HalfHourName(const std::size_t second) {
@@ -156,7 +157,7 @@ protected:
         const Core::NormalizationParameters& parameters = MakeParameters(),
         const std::size_t window = WINDOW
     ) {
-        Core::HalfHourMultiIndex index(SEGMENT_START, window);
+        Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
         index.SetNormalizationParameters(parameters);
 
         std::vector<Core::MLRecord> copy = records;
@@ -289,9 +290,9 @@ TEST_F(HalfHourIndex_Test, DirectionVectorsUseWeightsBasedOnTheirConfiguredDimen
 }
 
 TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWeightsForStorageAndQueries) {
-    constexpr std::size_t window = Core::MAX_INPUT_WINDOW_SECONDS;
-    constexpr auto dimension = Core::InputVectorDimension(window);
-    constexpr auto width = Core::BucketDuration(window);
+    constexpr std::size_t window = Fixtures::Windows.back();
+    constexpr auto dimension = Fixtures::Shape(window).Dimension();
+    constexpr auto width = Fixtures::Shape(window).BucketSeconds;
     std::vector<Core::MLRecord> records(window,{1.0f});
     BuildIndex(records, 0, MakeParameters(), window);
     const auto vectors = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_DIRECTION));
@@ -300,7 +301,7 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
     double totalWeight = 0;
     for (auto value : vectors[0]) totalWeight += value * value;
     EXPECT_NEAR(totalWeight / dimension, 1.3, 1e-6);
-    constexpr auto positionsPerHalfLife = static_cast<std::size_t>(Core::DirectionHalfLife(window) / width);
+    constexpr auto positionsPerHalfLife = static_cast<std::size_t>(Fixtures::Shape(window).HalfLifeSeconds / width);
     EXPECT_NEAR(std::pow(vectors[0][dimension - 1 - positionsPerHalfLife] / vectors[0].back(),2), 0.5, 1e-6);
     const auto magnitudes = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_MAGNITUDE));
     ASSERT_EQ(magnitudes.size(), 1u);
@@ -310,7 +311,7 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
     std::fill_n(query.begin(),width,Core::MLRecord{-1.0f});
     const double expectedSquaredDistance = 4 * std::pow(vectors[0].front(),2);
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, window);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
     const auto results = index.Query(query, 1);
     ASSERT_EQ(results.MagnitudeResults.size(), 1u);
     ASSERT_EQ(results.DirectionResults.size(), 1u);
@@ -322,7 +323,7 @@ TEST_F(HalfHourIndex_Test, MetadataTracksRecordOffsetsAndTradingDay) {
     const std::vector<Core::MLRecord> records = MakeRecords(WINDOW + 2);
     BuildIndex(records, 1800);
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
 
     // The second overlapping window starts one record after the segment offset.
     const auto results = index.Query(Window(records, 1), 1);
@@ -345,7 +346,7 @@ TEST_F(HalfHourIndex_Test, MagnitudeIgnoresSignAndDirectionIgnoresSize) {
     const std::vector<Core::MLRecord> records = MakeRecords(WINDOW);
     BuildIndex(records);
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
 
     // Same sizes, every direction flipped: identical magnitudes, different directions.
     std::vector<Core::MLRecord> flipped = records;
@@ -376,7 +377,7 @@ TEST_F(HalfHourIndex_Test, TiedMatchesPreferTheDaysAddedFirst) {
     };
 
     {
-        Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+        Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
         index.SetNormalizationParameters(MakeParameters());
 
         for (std::size_t day = 0; day < newestFirst.size(); ++day) {
@@ -388,7 +389,7 @@ TEST_F(HalfHourIndex_Test, TiedMatchesPreferTheDaysAddedFirst) {
         }
     }
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     const auto results = index.Query(pattern, 2);
 
     // All four days tie at distance 0; the cap keeps the two newest, newest first.
@@ -403,7 +404,7 @@ TEST_F(HalfHourIndex_Test, TiedMatchesPreferTheDaysAddedFirst) {
 }
 
 TEST_F(HalfHourIndex_Test, EmptyIndexReturnsNoResults) {
-    Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     index.SetNormalizationParameters(MakeParameters());
 
     const auto results = index.Query(MakeRecords(WINDOW), 5);
@@ -413,7 +414,7 @@ TEST_F(HalfHourIndex_Test, EmptyIndexReturnsNoResults) {
 }
 
 TEST_F(HalfHourIndex_Test, QueryRejectsIncorrectRecordCount) {
-    Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     index.SetNormalizationParameters(MakeParameters());
 
     EXPECT_THROW(index.Query(MakeRecords(WINDOW - 1), 5), std::invalid_argument);
@@ -424,7 +425,7 @@ TEST_F(HalfHourIndex_Test, QueryRespectsMaxResults) {
     const std::vector<Core::MLRecord> records = MakeRecords(WINDOW + 5);
     BuildIndex(records);
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
 
     const auto two = index.Query(Window(records, 0), 2);
     EXPECT_EQ(two.MagnitudeResults.size(), 2u);
@@ -455,7 +456,7 @@ TEST_F(HalfHourIndex_Test, BuildsFromTheRecordFixtureAndFindsItsOwnWindows) {
 
     BuildIndex(segment, 0, accumulator.GetParameters());
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
 
     for (const std::size_t start : {std::size_t{0}, std::size_t{500}, std::size_t{1799}}) {
         const auto results = index.Query(Window(day, start), 64);
@@ -477,13 +478,13 @@ TEST_F(HalfHourIndex_Test, BuildsFromTheRecordFixtureAndFindsItsOwnWindows) {
 }
 
 TEST_F(HalfHourIndex_Test, BuildsAndQueriesEveryInputWindowConfiguration) {
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
+    for (const std::size_t window : Fixtures::Windows) {
         const std::vector<Core::MLRecord> records = MakeRecords(window + 3, static_cast<std::uint32_t>(window));
         BuildIndex(records, 50, MakeParameters(0.1, 0.05), window);
 
-        EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, window)) << window << "s";
+        EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(window))) << window << "s";
 
-        const Core::HalfHourMultiIndex index(SEGMENT_START, window);
+        const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
         const auto results = index.Query(Window(records, 2, window), 1);
 
         ASSERT_EQ(results.MagnitudeResults.size(), 1u) << window << "s";
@@ -500,7 +501,7 @@ TEST_F(HalfHourIndex_Test, BuildsAndQueriesEveryInputWindowConfiguration) {
 TEST_F(HalfHourIndex_Test, IgnoresInsufficientRecords) {
     BuildIndex(MakeRecords(WINDOW - 1));
 
-    const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     const auto results = index.Query(MakeRecords(WINDOW), 5);
 
     EXPECT_TRUE(results.MagnitudeResults.empty());
@@ -508,7 +509,7 @@ TEST_F(HalfHourIndex_Test, IgnoresInsufficientRecords) {
 }
 
 TEST_F(HalfHourIndex_Test, RejectsVectorsBeforeNormalizationParameters) {
-    Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     std::vector<Core::MLRecord> records = MakeRecords(WINDOW);
 
     EXPECT_THROW(
@@ -518,7 +519,7 @@ TEST_F(HalfHourIndex_Test, RejectsVectorsBeforeNormalizationParameters) {
 }
 
 TEST_F(HalfHourIndex_Test, RejectsNormalizationChangesAfterIndexing) {
-    Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+    Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
     index.SetNormalizationParameters(MakeParameters());
 
     std::vector<Core::MLRecord> records = MakeRecords(WINDOW);
@@ -557,10 +558,10 @@ TEST_F(HalfHourIndex_Test, PersistsBothSubIndexesButOnlyMagnitudeNormalization) 
     EXPECT_NE(normalizationJson.find("\"mid_delta_mean\":2.5"), std::string::npos);
     EXPECT_NE(normalizationJson.find("\"mid_delta_stddev\":3.5"), std::string::npos);
 
-    EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW));
+    EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW)));
 
     // Reloading uses the persisted normalization, so the same raw window matches exactly.
-    const Core::HalfHourMultiIndex reloaded(SEGMENT_START, WINDOW);
+    const Core::HalfHourMultiIndex reloaded(SEGMENT_START, Fixtures::Shape(WINDOW));
     const auto results = reloaded.Query(Window(records, 1), 2);
 
     ASSERT_EQ(results.MagnitudeResults.size(), 2u);
@@ -576,7 +577,7 @@ TEST_F(HalfHourIndex_Test, LoadingAnIndexDoesNotRewriteItsFiles) {
     const auto before = std::filesystem::last_write_time(path);
 
     {
-        const Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+        const Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
         index.Query(MakeRecords(WINDOW), 1);
     }
 
@@ -584,22 +585,22 @@ TEST_F(HalfHourIndex_Test, LoadingAnIndexDoesNotRewriteItsFiles) {
 }
 
 TEST_F(HalfHourIndex_Test, BothIndexesRetainEveryTradingDayAfterReload) {
-    constexpr std::size_t window = Core::DEFAULT_INPUT_WINDOW_SECONDS;
+    constexpr std::size_t window = Fixtures::Windows.front();
     const std::array<std::filesystem::path, 5> days{
         "2026-08-31.rec", "2026-09-01.rec", "2026-09-02.rec", "2026-09-03.rec", "2026-09-04.rec"
     };
     std::vector<Core::MLRecord> records = MakeRecords(window);
 
     {
-        Core::HalfHourMultiIndex index(SEGMENT_START, window);
+        Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
         index.SetNormalizationParameters(MakeParameters());
         for (const auto& day : days) {
             index.AddVectorsToIndex(records, day, 0);
         }
     }
 
-    ASSERT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, window));
-    const Core::HalfHourMultiIndex reloaded(SEGMENT_START, window);
+    ASSERT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(window)));
+    const Core::HalfHourMultiIndex reloaded(SEGMENT_START, Fixtures::Shape(window));
     const auto results = reloaded.Query(records, days.size());
 
     ASSERT_EQ(results.MagnitudeResults.size(), days.size());
@@ -616,17 +617,17 @@ TEST_F(HalfHourIndex_Test, BothIndexesRetainEveryTradingDayAfterReload) {
 TEST_F(HalfHourIndex_Test, FilesExistRequiresEveryFileOfBothSubIndexes) {
     using Core::HalfHourIndex;
 
-    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW));
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW)));
 
     BuildIndex(MakeRecords(WINDOW));
-    ASSERT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW));
+    ASSERT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW)));
 
     // The direction index is complete without a normalization file.
-    EXPECT_TRUE(HalfHourIndex::FilesExist(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_DIRECTION));
+    EXPECT_TRUE(HalfHourIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW), HalfHourIndex::INX_TYPE_DIRECTION));
 
     // Another window or segment is unaffected.
-    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Core::INPUT_WINDOW_CONFIGURATIONS[1]));
-    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(1800, WINDOW));
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(Fixtures::Windows[1])));
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(1800, Fixtures::Shape(WINDOW)));
 
     const std::array<std::filesystem::path, 6> requiredFiles{
         IndexPath(SEGMENT_START, WINDOW, HalfHourIndex::INX_TYPE_MAGNITUDE),
@@ -641,7 +642,7 @@ TEST_F(HalfHourIndex_Test, FilesExistRequiresEveryFileOfBothSubIndexes) {
         const std::filesystem::path aside = file.string() + ".aside";
         std::filesystem::rename(file, aside);
 
-        EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW)) << "missing " << file;
+        EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW))) << "missing " << file;
 
         std::filesystem::rename(aside, file);
     }
@@ -654,7 +655,7 @@ TEST_F(HalfHourIndex_Test, RejectsIndexWithAnotherInputWindowDimension) {
     faiss::IndexFlatL2 incompatibleIndex(static_cast<int>(WINDOW) - 2);
     faiss::write_index(&incompatibleIndex, path.string().c_str());
 
-    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error);
 }
 
 TEST_F(HalfHourIndex_Test, RejectsMagnitudeIndexWithoutNormalizationParameters) {
@@ -662,7 +663,7 @@ TEST_F(HalfHourIndex_Test, RejectsMagnitudeIndexWithoutNormalizationParameters) 
 
     std::filesystem::remove(NormalizationPath(SEGMENT_START, WINDOW, Core::HalfHourIndex::INX_TYPE_MAGNITUDE));
 
-    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error);
 }
 
 TEST_F(HalfHourIndex_Test, RejectsMissingOrIncompatibleDirectionConfiguration) {
@@ -676,19 +677,19 @@ TEST_F(HalfHourIndex_Test, RejectsMissingOrIncompatibleDirectionConfiguration) {
         if (std::string_view(key) == "transform") changed.Set(key, "linear");
         else changed.Set(key, 999);
         std::ofstream(path) << changed.ToString();
-        EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW)) << key;
-        EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error) << key;
+        EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW))) << key;
+        EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error) << key;
     }
     std::filesystem::remove(path);
-    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, WINDOW));
-    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW)));
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error);
 }
 
 TEST_F(HalfHourIndex_Test, RejectsMetadataCountThatDoesNotMatchItsIndex) {
     BuildIndex(MakeRecords(WINDOW + 2));
     const auto path = MetadataPath(SEGMENT_START, WINDOW, Core::HalfHourIndex::INX_TYPE_DIRECTION);
     std::filesystem::resize_file(path, 12);
-    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error);
 }
 
 TEST_F(HalfHourIndex_Test, RejectsNormalizationFromAnotherInputWindow) {
@@ -703,13 +704,13 @@ TEST_F(HalfHourIndex_Test, RejectsNormalizationFromAnotherInputWindow) {
     const std::string configured = std::format("\"input_window_seconds\":{}", WINDOW);
     const std::size_t position = json.find(configured);
     ASSERT_NE(position, std::string::npos);
-    json.replace(position, configured.size(), std::format("\"input_window_seconds\":{}", Core::MAX_INPUT_WINDOW_SECONDS));
+    json.replace(position, configured.size(), std::format("\"input_window_seconds\":{}", Fixtures::Windows.back()));
 
     std::ofstream output(path, std::ios::trunc);
     output << json;
     output.close();
 
-    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, WINDOW), std::runtime_error);
+    EXPECT_THROW(Core::HalfHourMultiIndex(SEGMENT_START, Fixtures::Shape(WINDOW)), std::runtime_error);
 }
 
 // ============================================================ //
@@ -717,44 +718,39 @@ TEST_F(HalfHourIndex_Test, RejectsNormalizationFromAnotherInputWindow) {
 // ============================================================ //
 
 TEST(InputConfigTests, InputVectorDimensionIsOneFeaturePerBucket) {
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
-        EXPECT_EQ(Core::InputVectorDimension(window), 60u);
-        EXPECT_TRUE(Core::IsSupportedInputWindow(window));
-    }
-
-    for (const std::size_t unsupported : {0u, 10u, 15u, 25u, 65u}) {
-        EXPECT_FALSE(Core::IsSupportedInputWindow(unsupported)) << unsupported;
+    for (const std::size_t window : Fixtures::Windows) {
+        EXPECT_EQ(Fixtures::Shape(window).Dimension(), 60u);
     }
 }
 
 TEST(InputConfigTests, EachQueryUsesTheMostRecentConfiguredRecords) {
     std::vector<Core::MLRecord> records;
-    for (std::size_t i = 1; i <= Core::MAX_INPUT_WINDOW_SECONDS; ++i) {
+    for (std::size_t i = 1; i <= Fixtures::Windows.back(); ++i) {
         records.push_back(Core::MLRecord{.MidDelta = static_cast<float>(i)});
     }
 
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
+    for (const std::size_t window : Fixtures::Windows) {
         const std::span<const Core::MLRecord> queryWindow =
             Core::LatestInputWindow(std::span<const Core::MLRecord>(records), window);
 
         ASSERT_EQ(queryWindow.size(), window);
-        EXPECT_FLOAT_EQ(queryWindow.front().MidDelta, static_cast<float>(Core::MAX_INPUT_WINDOW_SECONDS - window + 1));
-        EXPECT_FLOAT_EQ(queryWindow.back().MidDelta, static_cast<float>(Core::MAX_INPUT_WINDOW_SECONDS));
+        EXPECT_FLOAT_EQ(queryWindow.front().MidDelta, static_cast<float>(Fixtures::Windows.back() - window + 1));
+        EXPECT_FLOAT_EQ(queryWindow.back().MidDelta, static_cast<float>(Fixtures::Windows.back()));
     }
 }
 
 TEST(InputConfigTests, LatestInputWindowRejectsUnsupportedOrShortInput) {
-    const std::vector<Core::MLRecord> records(Core::MAX_INPUT_WINDOW_SECONDS, Core::MLRecord{.MidDelta = 0.0f});
+    const std::vector<Core::MLRecord> records(Fixtures::Windows.back(), Core::MLRecord{.MidDelta = 0.0f});
     const std::span<const Core::MLRecord> span(records);
 
-    EXPECT_THROW(Core::LatestInputWindow(span, 25), std::invalid_argument);
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
+    EXPECT_THROW(Core::LatestInputWindow(span, 0), std::invalid_argument);
+    for (const std::size_t window : Fixtures::Windows) {
         EXPECT_THROW(Core::LatestInputWindow(span.first(window - 1), window), std::invalid_argument);
     }
 }
 
 TEST(InputConfigTests, HistoricalFutureBeginsAfterConfiguredInputWindow) {
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
+    for (const std::size_t window : Fixtures::Windows) {
         EXPECT_EQ(Core::HistoricalFutureStart(100, window), 100 + window);
     }
 }
@@ -786,9 +782,9 @@ TEST_F(HalfHourIndex_Test, RebuildAbortsIfDirectionIndexCannotBeDeleted) {
     if (!probe) GTEST_SKIP() << "This account bypasses directory write restrictions.";
     bool replacementConstructed = false;
     EXPECT_THROW({
-        Core::HalfHourMultiIndex::DeleteFiles(SEGMENT_START, WINDOW);
+        Core::HalfHourMultiIndex::DeleteFiles(SEGMENT_START, Fixtures::Shape(WINDOW));
         replacementConstructed = true;
-        Core::HalfHourMultiIndex index(SEGMENT_START, WINDOW);
+        Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
         index.SetNormalizationParameters(MakeParameters());
         auto records = MakeRecords(WINDOW);
         index.AddVectorsToIndex(records, RecordFixturePath, 0);
@@ -796,4 +792,25 @@ TEST_F(HalfHourIndex_Test, RebuildAbortsIfDirectionIndexCannotBeDeleted) {
     EXPECT_FALSE(replacementConstructed);
     EXPECT_EQ(ReadStoredVectors(directionPath).size(), 1u);
     EXPECT_EQ(std::filesystem::file_size(metadataPath), 12u);
+}
+
+TEST_F(HalfHourIndex_Test, EqualElapsedAgesHaveTheSameSquaredDistanceRatioAcrossResolutions) {
+    const std::vector<Core::MLRecord> records(24, {1.0f});
+    for (std::size_t width : {1u, 2u, 3u}) {
+        Core::IndexShape shape{records.size(), width, 6, 1.3, 5};
+        Core::HalfHourMultiIndex::DeleteFiles(0, shape);
+        {
+            Core::HalfHourMultiIndex builder(0, shape);
+            builder.SetNormalizationParameters(MakeParameters());
+            builder.AddVectorsToIndex(records, RecordFixturePath, 0);
+        }
+        Core::HalfHourMultiIndex index(0, shape);
+        auto mismatch = [&](std::size_t age) {
+            auto query = records;
+            std::fill_n(query.end() - width - age, width, Core::MLRecord{-1.0f});
+            return index.Query(query, 1).DirectionResults.at(0).Distance;
+        };
+        EXPECT_NEAR(mismatch(6) / mismatch(0), 0.5, 1e-6);
+        EXPECT_FLOAT_EQ(index.Query(records, 1).DirectionResults.at(0).Distance, 0);
+    }
 }

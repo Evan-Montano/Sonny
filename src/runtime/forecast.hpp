@@ -13,16 +13,6 @@
 namespace Runtime {
 
     /**
-     * @brief Number of future seconds read after each historical match.
-     */
-    inline constexpr std::size_t FORECAST_HORIZON_SECONDS = PredictionEvaluationWindow;
-
-    static_assert(
-        PredictionEvaluationHorizons.back() == FORECAST_HORIZON_SECONDS,
-        "The longest evaluated horizon must equal the forecast horizon."
-    );
-
-    /**
      * @brief What happened after one historical window that resembled the live window.
      */
     struct HistoricalMatch {
@@ -36,7 +26,7 @@ namespace Runtime {
         /**
          * @brief One-second midpoint changes immediately after the matched window.
          */
-        std::array<double, FORECAST_HORIZON_SECONDS> MidDeltas{};
+        std::vector<double> MidDeltas{};
     };
 
     /**
@@ -67,13 +57,13 @@ namespace Runtime {
          * @brief Weighted mean of |cumulative move| across the magnitude matches at each evaluation horizon.
          * Absolute values cannot cancel out, so this is the expected size of the move regardless of direction.
          */
-        std::array<double, PredictionEvaluationHorizons.size()> ExpectedMagnitudes{};
+        std::vector<double> ExpectedMagnitudes{};
 
         /**
          * @brief Weighted net vote of the direction matches at each evaluation horizon, in [-1, 1].
          * +1 means every match moved up by that horizon, -1 every match moved down, 0 an even split (or all flat).
          */
-        std::array<double, PredictionEvaluationHorizons.size()> DirectionAgreement{};
+        std::vector<double> DirectionAgreement{};
     };
 
     /**
@@ -85,7 +75,7 @@ namespace Runtime {
      * @param squaredDistance Distance returned by HalfHourIndex::Query.
      * @return Positive weight.
      */
-    double MatchWeight(float squaredDistance);
+    double MatchWeight(float squaredDistance, double epsilon, double power);
 
     /**
      * @brief Weight for a direction match given its FAISS distance.
@@ -97,12 +87,6 @@ namespace Runtime {
      * @return Positive weight, at most 1.
      */
     double DirectionMatchWeight(float squaredDistance);
-
-    /**
-     * @brief Moves smaller than this (in dollars) count as flat when a direction match votes.
-     * Matches PredictionAnalytics' threshold so a "flat" vote means the same thing in both places.
-     */
-    inline constexpr double FLAT_MOVE_EPSILON = 0.0005;
 
     /**
      * @brief Build a forecast by combining the two indexes' matches.
@@ -119,7 +103,7 @@ namespace Runtime {
     ForecastSummary BuildForecast(
         std::span<const HistoricalMatch> magnitudeMatches,
         std::span<const HistoricalMatch> directionMatches,
-        std::int64_t asOfTimestampMs
+        std::int64_t asOfTimestampMs, std::span<const std::size_t> horizons, double flatEpsilon
     );
 
 }

@@ -31,7 +31,7 @@ namespace Core {
         public:
             // CONSTRUCTORS
 
-            HalfHourIndex_Magnitude(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+            HalfHourIndex_Magnitude(const std::size_t &numOfSeconds, IndexShape shape, const TrainingCorpus* training = nullptr);
 
             // METHODS
 
@@ -74,7 +74,7 @@ namespace Core {
         public:
             // CONSTRUCTORS
 
-            HalfHourIndex_Direction(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+            HalfHourIndex_Direction(const std::size_t &numOfSeconds, IndexShape shape, const TrainingCorpus* training = nullptr);
 
             // METHODS
 
@@ -112,7 +112,7 @@ namespace Core {
          * @brief Number of one-second records in each indexed window.
          * 
          */
-        std::size_t _inputWindowSeconds{DEFAULT_INPUT_WINDOW_SECONDS};
+        IndexShape Shape;
 
         /**
          * @brief Holds the magnitude and direction query vectors for one input window.
@@ -142,7 +142,7 @@ namespace Core {
          * @brief Loads a half-hour index for a specific input-window configuration: the magnitude and
          * direction sub-indexes.
          */
-        HalfHourMultiIndex(const std::size_t &numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+        HalfHourMultiIndex(const std::size_t &numOfSeconds, IndexShape shape, const TrainingCorpus* training = nullptr);
 
         // MEMBERS
 
@@ -213,16 +213,16 @@ namespace Core {
          * back to disk on destruction, so read-only callers (like the live runtime) must check first.
          *
          * @param numOfSeconds Any second inside the segment, measured from the market open.
-         * @param inputWindowSeconds Input window configuration the indexes were built for.
+         * @param shape Input window configuration the indexes were built for.
          * @return true if every required file is present.
          */
-        static bool FilesExist(std::size_t numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+        static bool FilesExist(std::size_t numOfSeconds, IndexShape shape, const TrainingCorpus* training = nullptr);
 
         /**
          * @brief Deletes both sub-indexes of a segment so they can be rebuilt from scratch.
          * @throws std::filesystem::filesystem_error If cleanup fails; do not construct a replacement.
          */
-        static void DeleteFiles(std::size_t numOfSeconds, std::size_t inputWindowSeconds, const TrainingCorpus* training = nullptr);
+        static void DeleteFiles(std::size_t numOfSeconds, IndexShape shape, const TrainingCorpus* training = nullptr);
 
     };
 

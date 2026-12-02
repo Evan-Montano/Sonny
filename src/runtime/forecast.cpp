@@ -38,19 +38,17 @@ namespace Runtime {
             }
         }
 
-        int MoveDirection(const double cumulative) {
-            if (cumulative > FLAT_MOVE_EPSILON) return 1;
-            if (cumulative < -FLAT_MOVE_EPSILON) return -1;
+        int MoveDirection(const double cumulative, double flatEpsilon) {
+            if (cumulative > flatEpsilon) return 1;
+            if (cumulative < -flatEpsilon) return -1;
             return 0;
         }
 
     }
 
-    double MatchWeight(const float squaredDistance) {
-        constexpr double DISTANCE_EPSILON = 1e-6;
-        constexpr double DISTANCE_POWER = 2.0;
+    double MatchWeight(const float squaredDistance, double epsilon, double power) {
 
-        return 1.0 / std::pow(static_cast<double>(squaredDistance) + DISTANCE_EPSILON, DISTANCE_POWER);
+        return 1.0 / std::pow(static_cast<double>(squaredDistance) + epsilon, power);
     }
 
     double DirectionMatchWeight(const float squaredDistance) {
@@ -60,19 +58,22 @@ namespace Runtime {
     ForecastSummary BuildForecast(
         const std::span<const HistoricalMatch> magnitudeMatches,
         const std::span<const HistoricalMatch> directionMatches,
-        const std::int64_t asOfTimestampMs
+        const std::int64_t asOfTimestampMs, std::span<const std::size_t> horizons, double flatEpsilon
     ) {
         // === MAGNITUDE: weighted mean of |cumulative move| per future second === //
 
-        std::array<double, FORECAST_HORIZON_SECONDS> weightedAbsoluteCumulative{};
+        if (horizons.empty() || std::ranges::min(horizons) == 0) throw std::invalid_argument("Empty or zero forecast horizon");
+        const auto futureSeconds = std::ranges::max(horizons);
+        std::vector<double> weightedAbsoluteCumulative(futureSeconds);
         WeightTotals magnitudeWeights{};
 
         for (const HistoricalMatch& match : magnitudeMatches) {
             magnitudeWeights.Total += match.Weight;
             magnitudeWeights.Squared += match.Weight * match.Weight;
 
+            if (match.MidDeltas.size() < futureSeconds) throw std::invalid_argument("Short historical future");
             double cumulative = 0.0;
-            for (std::size_t second = 0; second < FORECAST_HORIZON_SECONDS; ++second) {
+            for (std::size_t second = 0; second < futureSeconds; ++second) {
                 cumulative += match.MidDeltas[second];
                 weightedAbsoluteCumulative[second] += match.Weight * std::abs(cumulative);
             }
@@ -82,17 +83,18 @@ namespace Runtime {
 
         // === DIRECTION: weighted vote on the sign of the cumulative move per future second === //
 
-        std::array<double, FORECAST_HORIZON_SECONDS> weightedDirectionVotes{};
+        std::vector<double> weightedDirectionVotes(futureSeconds);
         WeightTotals directionWeights{};
 
         for (const HistoricalMatch& match : directionMatches) {
             directionWeights.Total += match.Weight;
             directionWeights.Squared += match.Weight * match.Weight;
 
+            if (match.MidDeltas.size() < futureSeconds) throw std::invalid_argument("Short historical future");
             double cumulative = 0.0;
-            for (std::size_t second = 0; second < FORECAST_HORIZON_SECONDS; ++second) {
+            for (std::size_t second = 0; second < futureSeconds; ++second) {
                 cumulative += match.MidDeltas[second];
-                weightedDirectionVotes[second] += match.Weight * MoveDirection(cumulative);
+                weightedDirectionVotes[second] += match.Weight * MoveDirection(cumulative, flatEpsilon);
             }
         }
 
@@ -111,9 +113,12 @@ namespace Runtime {
             .DirectionEffectiveMatches = directionWeights.EffectiveMatches()
         };
 
+        summary.ExpectedMagnitudes.resize(horizons.size());
+        summary.DirectionAgreement.resize(horizons.size());
+        summary.Forecast.CumulativeChanges.resize(horizons.size());
         // Horizons are 1-based seconds; the arrays above are 0-based.
-        for (std::size_t i = 0; i < PredictionEvaluationHorizons.size(); ++i) {
-            const std::size_t second = PredictionEvaluationHorizons[i] - 1;
+        for (std::size_t i = 0; i < horizons.size(); ++i) {
+            const std::size_t second = horizons[i] - 1;
 
             const double magnitude = weightedAbsoluteCumulative[second] / magnitudeWeights.Total;
             const double agreement = weightedDirectionVotes[second] / directionWeights.Total;

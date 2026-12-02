@@ -59,10 +59,13 @@ namespace Runtime {
          */
         std::size_t WindowSize = 0;
         std::size_t InputCapacity = 0;
-        std::string ForecastStatus;
+        double FlatEpsilon{};
+        std::string ExecutionMode;
+        std::vector<std::string> ForecastStatus;
+        std::size_t SelectedIndex{};
 
         /**
-         * @brief (Unix second, midpoint change) pairs covering the last MAX_INPUT_WINDOW_SECONDS.
+         * @brief (Unix second, midpoint change) pairs covering the configured input history.
          */
         std::deque<std::pair<std::int64_t, double>> RecentDeltas;
 

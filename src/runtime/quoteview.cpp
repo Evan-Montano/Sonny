@@ -2,9 +2,7 @@
 // Implementation of the live quote-stream view.
 
 #include "quoteview.hpp"
-#include "predictionexperiment.hpp"
 #include "common/datetime.hpp"
-#include "core/inputconfig.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,14 +13,9 @@ namespace Runtime {
 
     namespace {
 
-        /**
-         * @brief Moves smaller than this are shown as flat. Matches the direction threshold used by the analytics.
-         */
-        constexpr double FLAT_THRESHOLD = 0.0005;
-
-        ftxui::Color DirectionColor(const double delta) {
-            if (delta > FLAT_THRESHOLD) return ftxui::Color::Green;
-            if (delta < -FLAT_THRESHOLD) return ftxui::Color::Red;
+        ftxui::Color DirectionColor(double delta, double flatEpsilon) {
+            if (delta > flatEpsilon) return ftxui::Color::Green;
+            if (delta < -flatEpsilon) return ftxui::Color::Red;
             return ftxui::Color::GrayDark;
         }
 
@@ -34,7 +27,7 @@ namespace Runtime {
             return available ? std::format("${:+.4f}", value) : "waiting";
         }
 
-        ftxui::Element RenderSparkline(const std::deque<std::pair<std::int64_t, double>>& deltas) {
+        ftxui::Element RenderSparkline(const std::deque<std::pair<std::int64_t, double>>& deltas, double flatEpsilon) {
             static constexpr std::array<const char*, 8> LEVELS{"·", "▁", "▂", "▃", "▄", "▅", "▆", "█"};
 
             if (deltas.empty()) {
@@ -51,10 +44,10 @@ namespace Runtime {
             constexpr std::size_t visibleSeconds = 60;
             for (std::size_t i = deltas.size() - std::min(deltas.size(), visibleSeconds); i < deltas.size(); ++i) {
                 const double delta = deltas[i].second;
-                const std::size_t level = maxDelta < FLAT_THRESHOLD
+                const std::size_t level = maxDelta < flatEpsilon
                     ? 0
                     : std::min<std::size_t>(7, static_cast<std::size_t>(std::ceil(std::abs(delta) / maxDelta * 7.0)));
-                bars.push_back(ftxui::text(LEVELS[level]) | ftxui::color(DirectionColor(delta)));
+                bars.push_back(ftxui::text(LEVELS[level]) | ftxui::color(DirectionColor(delta, flatEpsilon)));
             }
 
             return ftxui::hbox(std::move(bars));
@@ -89,7 +82,7 @@ namespace Runtime {
 
         // Keep exactly the seconds the longest input window can see.
         while (RecentDeltas.empty() == false &&
-               second - RecentDeltas.front().first >= static_cast<std::int64_t>(Core::MAX_INPUT_WINDOW_SECONDS)) {
+               second - RecentDeltas.front().first >= static_cast<std::int64_t>(InputCapacity)) {
             RecentDeltas.pop_front();
         }
         RecentDeltas.emplace_back(second, delta);
@@ -130,15 +123,15 @@ namespace Runtime {
             ftxui::text("PRICE MOVEMENT") | ftxui::bold,
             ftxui::vbox({
                 ftxui::text(std::format("Last 1s Δ   {}", DeltaOrPlaceholder(state.HasDelta, state.LatestDelta)))
-                    | ftxui::color(DirectionColor(state.LatestDelta)) | ftxui::bold,
+                    | ftxui::color(DirectionColor(state.LatestDelta, state.FlatEpsilon)) | ftxui::bold,
                 ftxui::text(std::format("Session Δ  {}", DeltaOrPlaceholder(state.HasDelta, state.SessionDelta)))
-                    | ftxui::color(DirectionColor(state.SessionDelta)),
+                    | ftxui::color(DirectionColor(state.SessionDelta, state.FlatEpsilon)),
                 ftxui::text(std::format(
                     "Last {}s Δ {}  ({} obs)",
-                    Core::MAX_INPUT_WINDOW_SECONDS,
+                    state.InputCapacity,
                     DeltaOrPlaceholder(state.HasDelta, rollingDelta),
                     state.RecentDeltas.size()
-                )) | ftxui::color(DirectionColor(rollingDelta)),
+                )) | ftxui::color(DirectionColor(rollingDelta, state.FlatEpsilon)),
                 ftxui::text("Green = up   Red = down") | ftxui::color(ftxui::Color::GrayDark)
             })
         ) | ftxui::flex;
@@ -146,7 +139,7 @@ namespace Runtime {
         const ftxui::Element sparklinePanel = ftxui::window(
             ftxui::text("RECENT ONE-SECOND MIDPOINT CHANGES  (oldest → newest)"),
             ftxui::vbox({
-                RenderSparkline(state.RecentDeltas),
+                RenderSparkline(state.RecentDeltas, state.FlatEpsilon),
                 ftxui::hbox({
                     ftxui::text("−") | ftxui::color(ftxui::Color::Red),
                     ftxui::text(" down   "),
@@ -165,8 +158,10 @@ namespace Runtime {
                     state.WindowSize,
                     state.InputCapacity
                 )),
-                ftxui::text(state.ForecastStatus.empty() ? "Waiting for a forecast" :
-                    std::format("{}s forecast ({} matches max)  {}", PredictionEvaluationHorizons.front(), PREDICTION_MATCH_COUNTS.back(), state.ForecastStatus)),
+                ftxui::text(state.ForecastStatus.empty() ? "Checking generated indexes" :
+                    std::format("{}   Index {} of {}{}", state.ExecutionMode, state.SelectedIndex + 1, state.ForecastStatus.size(),
+                        state.ForecastStatus.size() > 1 ? "   ↑/↓ to browse" : "")),
+                ftxui::paragraph(state.ForecastStatus.empty() ? "" : state.ForecastStatus.at(state.SelectedIndex)),
                 ftxui::text("Press Escape to return to the menu.") | ftxui::color(ftxui::Color::GrayDark)
             })
         );

@@ -47,12 +47,6 @@ namespace Runtime {
     public:
         // MEMBERS
 
-        /**
-         * @brief Longest run of quiet seconds that is carried forward. Anything longer is treated as
-         * a feed interruption and resets the stream rather than inventing that much flat data.
-         */
-        static constexpr std::int64_t MAX_CARRIED_FORWARD_SECONDS = 5;
-
         using RecordCallback = std::function<void(const LiveRecord&)>;
         using ResetCallback = std::function<void()>;
 
@@ -64,7 +58,7 @@ namespace Runtime {
          * @param onRecord Receives each completed second, oldest to newest, with no gaps.
          * @param onReset Called when continuity is lost; records before and after a reset must not be joined.
          */
-        OneSecondAggregator(RecordCallback onRecord, ResetCallback onReset);
+        OneSecondAggregator(RecordCallback onRecord, ResetCallback onReset, std::int64_t maxCarriedSeconds);
 
         // METHODS
 
@@ -108,6 +102,8 @@ namespace Runtime {
          * @brief Receives completed seconds.
          */
         RecordCallback OnRecord;
+        /** @brief Maximum gap filled with unobserved seconds before resetting continuity. */
+        std::int64_t MaxCarriedSeconds;
 
         /**
          * @brief Receives continuity resets.

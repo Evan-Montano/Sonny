@@ -31,7 +31,7 @@ Storage uses binary units (GiB = 2³⁰ bytes, MiB = 2²⁰ bytes). Disk sizes a
 - Exact nearest-neighbor search through FAISS, with selective half-hour loading and cross-segment ranking.
 - TLS MQTT quote ingestion, signed HTTPS subscriptions, Protobuf decoding, and read-only Secret Service credential lookup.
 - Live Webull and accelerated Dukascopy replay providers share rolling inputs, chronological forecast generation and evaluation.
-- Five temporal resolutions, independently normalized magnitude indexes, elapsed-time direction weights and cutoff-specific training data.
+- Configurable temporal resolutions, independently normalized magnitude indexes, elapsed-time direction weights and cutoff-specific training data.
 
 ## Architecture and Data Flow
 
@@ -80,7 +80,7 @@ Webull callbacks enqueue finalized records and continuity resets. The operation 
 
 **Keep the stored feature small and the search representations separate.** A record contains one float, `mid_delta`. Magnitude vectors use normalized absolute deltas; direction vectors use weighted signs. The full overlapping vectors are stored in FAISS, so indexes are much larger than the compact records. Separating these representations avoids cancellation when estimating the size of historical future moves; whether this improves forecasting requires evaluation.
 
-**Make gaps and provenance visible.** Daily export checks, validation markers, missing-index handling, observed/unobserved live seconds, and configuration labels support diagnosis. They are not a complete experiment manifest: logs do not record a source revision, index checksum, all algorithm settings, or process memory.
+**Make gaps and provenance visible.** Daily export checks, validation markers, missing-index handling, observed/unobserved live seconds, and configuration labels support diagnosis. Daily experiment logs include the configuration snapshot and pinned dataset identity.
 
 ## Historical Data and Storage
 
@@ -94,17 +94,17 @@ The `.rec` files remain signed and unnormalized. Normalized magnitudes are const
 
 The builder pins the dates and contents of every eligible training record file in memory. Each half-hour has independent population statistics for the absolute net displacement of a bucket starting at any eligible second. The two exact FAISS `IndexFlatL2` indexes store normalized magnitude and temporally weighted direction. Each one-second anchor uses contiguous buckets ending at the input endpoint. Newest trading days enter first to preserve the existing FAISS tie order.
 
-Direction weight decays exponentially with age in seconds. Its mean across coordinates is 1.3, and each direction coordinate uses the square root of its weight. The magnitude search retains the pooled cross-segment distance scale. Each search requests up to 128 candidates per feature and segment and uses the existing nearest-neighbor ranking. Indexed windows must leave enough time for the full 180-second historical future in the same session.
+In the supplied configuration, direction weight decays exponentially with age in seconds. Its mean across coordinates is 1.3, and each direction coordinate uses the square root of its weight. The magnitude search retains the pooled cross-segment distance scale. Each search requests up to 128 candidates per feature and segment and uses the existing nearest-neighbor ranking. Indexed windows must leave enough time for the full 180-second historical future in the same session.
 
 ## Live Runtime and Offline Runtime
 
-The Webull sandbox client connects through TLS MQTT and a signed HTTPS subscription. It aggregates the last quote in each second, marks up to five carried seconds as unobserved, and resets continuity on longer gaps or unusable books. Offline Runtime reads a selected Dukascopy session one signed delta at a time. Its simulated New York clock advances without a wall-clock delay. Both paths use the same rolling window, per-configuration warm-up, segment selection, five-second market-time cadence, forecasts and evaluation code.
+The Webull sandbox client connects through TLS MQTT and a signed HTTPS subscription. It aggregates the last quote in each second, marks up to the configured number of carried seconds as unobserved, and resets continuity on longer gaps or unusable books. Offline Runtime reads a selected Dukascopy session one signed delta at a time. Its simulated New York clock advances without a wall-clock delay. Both paths use the same rolling window, per-configuration warm-up, segment selection, configured market-time cadence, forecasts and evaluation code.
 
 Existing Dukascopy records contain a zero opening sentinel and no tick-presence flags. Replay uses the opening second as a baseline and treats each subsequent stored second as observed. A quiet carried-forward second therefore counts as observed in replay, while a corresponding Webull feed gap can make a live horizon incomplete. Replay cannot reconstruct Webull spread, packet arrivals, reconnects or within-second order from these files. If live search falls behind incoming data, the queue preserves anchor order and wall-clock availability can lag market time. Both modes use the regular weekday session clock. The historical exporter supplies full-length days and has no exchange holiday or early-close calendar.
 
 ## Forecasting Methodology and Evaluation
 
-The historical future starts at the matched record offset plus the raw input duration. Magnitude forecasts average absolute cumulative historical moves using weights of `1 / (squared_distance + 1e-6)^2`. Separate direction matches vote with weights of `1 / (1 + squared_distance)`. Match caps are 2, 4, 8, 16 and 32. Every forecast is finalized before the next observation enters the engine. Overlapping predictions accumulate their own subsequent seconds. Reports cover 5, 10, 15, 30, 60, 90, 120 and 180 seconds. A gap, cancellation or session reset preserves mature horizons and marks horizons with missing observations incomplete.
+The historical future starts at the matched record offset plus the raw input duration. Magnitude forecasts average absolute cumulative historical moves using weights of `1 / (squared_distance + 1e-6)^2`. Separate direction matches vote with weights of `1 / (1 + squared_distance)`. The supplied match caps are 2, 4, 8, 16 and 32. Every forecast is finalized before the next observation enters the engine. Overlapping predictions accumulate their own subsequent seconds. The supplied reports cover 5, 10, 15, 30, 60, 90, 120 and 180 seconds. A gap, cancellation or session reset preserves mature horizons and marks horizons with missing observations incomplete.
 
 The November 19 results below predate the held-out runtime change and used subsequent-observation evaluation. That log contains **one sandbox run, 09:37:26–09:47:17 as logged**, with 111 anchors and complete evaluations for each cap. All indexed location dates end November 10, before the log date. This supports evaluation against later stream observations, but the log lacks full payload timestamps/provenance to establish genuinely unseen **production** market data or independently exclude sandbox replay. No several-hour run is present in the available logs.
 
@@ -457,24 +457,36 @@ The top-level CMake file currently forces `Debug` and `-g -O0`; passing `-DCMAKE
 
 ## Configuration and Usage
 
-Run `./build/sonny` from the project root. Sonny reads [experiment.json](experiment.json) at the start of each operation. The supplied experiment selects the control, one segment, and the three most recent local sessions as of December 1, 2026. Its exclusive training cutoff is **2026-11-24**. The build uses all 2,281 available earlier sessions beginning February 17, 2017. Changing a training record, the cutoff, the input representation or the required future selects a different index identity.
+Run `./build/sonny` from the project root. Edit [index_settings.json](index_settings.json) between menu operations. **Update Indexes**, **Live Runtime**, and **Offline Runtime** each read and validate one snapshot. An experiment already in progress keeps its original settings.
 
-| Configuration | Input seconds | Bucket seconds | Dimensions per feature | Direction half-life, seconds | Estimated disk, GiB |
-|---|---:|---:|---:|---:|---:|
-| Control | 60 | 1 | 60 | 15 | 24.80 |
-| A | 120 | 2 | 60 | 30 | 24.73 |
-| B | 180 | 3 | 60 | 45 | 24.67 |
-| C | 300 | 5 | 60 | 75 | 24.54 |
-| D | 600 | 10 | 60 | 150 | 24.22 |
+1. Copy an entry in `indexes`, give it a unique name, and edit its fields. Set `mode` to `single` to run the first entry, or `multi` to run all entries on the same stream. Entries may have identical window durations. The supplied single-mode control uses 60 seconds, one-second buckets, one nearby segment, and a 15-second exponential half-life. Four additional definitions preserve the other original resolutions.
+2. Choose **Setup → Update Indexes** for the initial build and whenever a required representation is missing. This removes the previous contents of `storage/indexes` and `storage/metadata` and builds every distinct active representation. Each session segment contains a magnitude and a direction index. A collection becomes available when its completion manifest has been published. Repeat Update Indexes after an interruption.
+3. Choose **Sandbox → Offline Runtime** to replay the configured dates, or **Sandbox → Live Runtime (Webull sandbox)** to consume Webull quotes. The live provider requires sandbox credentials in Linux Secret Service. Use the up and down arrows to inspect each active index, including its loaded segments (numbered from zero at the open), hits across scored horizons and caps, and latest search/forecast time. Escape ends the run and scores available outcomes.
 
-1. Set `input_seconds` to the windows to generate. Use `[60, 120, 180, 300, 600]` for the entire experiment. Choose **Setup → Update Indexes**. This regenerates each selected resolution's magnitude and direction FAISS files, location tables, normalization and direction sidecars, and payload digests under the training-specific directories in `storage/indexes` and `storage/metadata`. The original corpus and daily record files supply all necessary input.
-2. Set `segments` to the number of nearby half-hours to search **per configuration** (1–13). Set `max_configurations` to the maximum simultaneous configurations. Generation processes one configuration and segment at a time. Runtime rejects a selection exceeding the configured limit or estimated available memory. To compare in batches, retain the same cutoff, dates and segment count.
-3. Choose **Sandbox → Offline Runtime**. The form accepts multiple space-separated trading dates, input durations and the exclusive training cutoff used for the build. Choose **Start replay** once for the entire selection. Escape cancels after the current operation, then writes pending evaluation results. The display includes simulated Eastern time, speed, progress and ETA.
-4. For unseen Webull observations, choose **Sandbox → Live Runtime (Webull sandbox)**. Set `input_seconds` to the desired built subset and retain the same training cutoff. The live provider requires Webull sandbox credentials in Linux Secret Service.
+| Top-level field | Meaning |
+|---|---|
+| `mode`, `indexes` | Execution mode and ordered, nonempty array of definitions. Every entry is validated, including inactive ones. |
+| `training_from`, `training_before` | Inclusive first date and exclusive cutoff for training records, in YYYY-MM-DD format. |
+| `dates` | Distinct replay weekdays on or after the cutoff, processed in chronological order. Offline requires at least one local record file. |
+| `prediction_interval_seconds` | Positive market-time cadence. An anchor is eligible when its Unix second is divisible by this value. |
+| `max_carried_forward_seconds` | Maximum live gap filled with unobserved seconds before a continuity reset. Zero resets on any gap. |
+| `flat_move_epsilon` | Positive midpoint-change threshold for flat direction votes and evaluation. |
 
-**Capacity.** A full half-hour has up to 1,800 anchors per training date. Each anchor occupies two 60-float vectors and two 12-byte disk locations, or 504 bytes. At the supplied cutoff, allow **1.93 GiB per configuration per full segment**, **3.85 GiB for two configurations**, or **9.64 GiB for all five** with one segment each. Multiply by `segments`, then allow a shared **204 MiB** for the signed training records, plus library, allocator, transient metadata and log buffers. These are payload estimates. Runtime shares identical resident location tables. The final half-hour has fewer eligible anchors because inputs and futures must finish before the close. All five complete index collections require approximately **123 GiB** together, in addition to old collections and runtime logs. During generation FAISS buffer growth can exceed the final size of a segment pair.
+| Per-index field | Meaning |
+|---|---|
+| `name` | Unique display and log identifier. |
+| `window_seconds`, `resolution_seconds` | Positive input duration and uniform bucket width. The width must divide the duration. Each bucket stores net displacement. |
+| `half_hour_segments` | Number of adjacent half-hours searched, from 1 to 13, limited to segments with eligible historical anchors. |
+| `horizons` | Distinct positive forecast offsets in elapsed seconds. Input plus longest horizon must fit in a regular session. Outcomes always use one-second deltas. |
+| `match_caps`, `query_results` | Distinct positive caps on usable matches. Optional candidate count defaults to the largest cap and must cover it. |
+| `magnitude_distance_epsilon`, `magnitude_distance_power` | Positive parameters for the magnitude match vote, `1 / (squared_distance + epsilon)^power`. Direction matches use `1 / (1 + squared_distance)`. |
+| `temporal_weighting` | Use `{"type":"none"}` for unweighted signs, or `{"type":"exponential","half_life_seconds":15,"average_weight":1.3}`. Exponential weights use elapsed age in seconds and normalize to the requested average (default 1). Stored and query direction coordinates both use the square root of each weight for FAISS squared L2. |
 
-**Logs and comparisons.** Per-date JSON Lines files are under `storage/logs/{live,offline}/<run-id>/<date>.jsonl`. Match events record ranked origins, squared distances and RMS distances per dimension. Forecast events include magnitudes, signed predictions, agreement and effective counts. Evaluation events contain actual outcomes, observed seconds, absolute errors, zero-movement baselines and directional classifications. A null actual marks an incomplete horizon. Numeric zero distinguishes a stationary actual or zero forecast in its respective field. Performance events report milliseconds per configuration and anchor. Compare complete outcomes by intersecting date, anchor, horizon and cap across the selected resolutions. Shorter windows retain their earlier forecasts.
+**When to rebuild.** The index identity includes the training cutoff and training record contents, window, resolution, direction transform, and longest horizon. The longest horizon determines which historical windows have a complete future before the close. Changes to other horizons, match caps, candidate count, vote parameters, segment count, names, cadence, replay dates, or execution mode can reuse any required representations present in the completed collection. Both runtimes check the manifest and file digests before consuming observations.
+
+**Capacity.** A full half-hour has up to 1,800 anchors per training date. Each anchor occupies two 60-float vectors and two 12-byte disk locations, or 504 bytes. At the supplied cutoff, allow **1.93 GiB per configuration per full segment**, **3.85 GiB for two configurations**, or **9.64 GiB for all five** with one segment each. Multiply by `half_hour_segments`, then allow a shared **204 MiB** for the signed training records, plus library, allocator, transient metadata and log buffers. These are payload estimates. Runtime shares identical resident location tables. The final half-hour has fewer eligible anchors because inputs and futures must finish before the close. All five complete index collections require approximately **123 GiB** together, in addition to source records and runtime logs. During generation FAISS buffer growth can exceed the final size of a segment pair.
+
+**Logs and comparisons.** Per-date JSON Lines files are under `storage/logs/{live,offline}/<run-id>/<date>.jsonl`. Each log starts with the complete settings snapshot and training dataset identity. Match events record ranked origins, squared distances and RMS distances per dimension. Forecast events include magnitudes, signed predictions, agreement and effective counts. Evaluation events contain actual outcomes, observed seconds, absolute errors, zero-movement baselines and directional classifications. A null actual marks an incomplete horizon. Numeric zero distinguishes a stationary actual or zero forecast in its respective field. Performance events report milliseconds per configuration and anchor. Compare complete outcomes by intersecting date, anchor, horizon and cap across the selected resolutions. Shorter windows retain their earlier forecasts.
 
 From **Setup**, choose **Download Missing Records (Keeps Existing)** to acquire absent or invalid days, then **Update Indexes** for the active configuration. Download/rebuild operations can take substantial time. **Run All Setup Processes (Clears Everything)** deletes corpus, record, and index directories before rebuilding; **Download Historical Records (Clears Existing)** replaces daily exports. **Clear Log File** truncates the current day's evidence after a UI confirmation. Keep experiment logs before using it.
 

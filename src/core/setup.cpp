@@ -5,19 +5,13 @@
 #include "../common/storage.hpp"
 #include "../dukascopy/dukascopy.hpp"
 #include "../common/logger.hpp"
-#include "core/structures.hpp"
-#include "halfhourmultiindex.hpp"
-#include "transformer.hpp"
-#include "inputconfig.hpp"
 #include "training.hpp"
-#include "runtime/forecast.hpp"
+#include <set>
 #include "../ui/ui.hpp"
 
 #include <cstddef>
 #include <format>
 #include <ftxui/dom/elements.hpp>
-#include <span>
-#include <ranges>
 
 namespace Core {
     namespace Setup {
@@ -30,13 +24,15 @@ namespace Core {
             Logger::Info("Deleting all records..", true);
             Common::Storage::DeleteDirectory("storage/corpus");
             Common::Storage::DeleteDirectory("storage/records");
-            Common::Storage::DeleteDirectory("storage/indexes");
         }
 
+        static void RebuildIndexes(const ExperimentSettings& settings);
+
         void ExecuteTotalSetupProcess() {
+            const auto settings = ExperimentSettings::Read();
             DeleteAllStorageDirectories();
             ExecuteDownloadAllRecordFiles();
-            ExecuteUpdateIndexes();
+            RebuildIndexes(settings);
         }
 
         void ExecuteDownloadAllRecordFiles() {
@@ -48,26 +44,16 @@ namespace Core {
         }
         
         void ExecuteUpdateIndexes() {
-            using namespace Common::Storage;
+            RebuildIndexes(ExperimentSettings::Read());
+        }
 
-            constexpr std::size_t RECORDS_PER_HALF_HOUR = 1800;
-            constexpr std::size_t TOTAL_SEGMENTS = 13;
+        static void RebuildIndexes(const ExperimentSettings& settings) {
+            std::set<IndexShape> shapes;
+            for (const auto& index : settings.Active()) shapes.insert(index.Shape);
+            std::size_t totalUnits = 0;
 
-            const auto settings = ExperimentSettings::Read(false);
-            const TrainingCorpus training(settings.Cutoff);
-            const auto totalDays = training.Days.size();
 
-            // The runtime's active windows are the only ones built, so every index the runtime
-            // looks for is one this build was asked to create.
-            const std::vector<std::size_t> inputWindows = settings.Windows;
-
-            // Two passes for every segment-day:
-            // 1. Calculate normalization statistics.
-            // 2. Normalize records and build the index.
-            // Passes that are not needed (reused indexes) count as done straight away.
-            const std::size_t totalUnits = totalDays * TOTAL_SEGMENTS * 2 * inputWindows.size();
-
-            std::string status{};
+            std::string status = "Reading training sessions";
             std::string currentDate{};
             std::string currentSegment{};
             std::string currentWindow{};
@@ -82,7 +68,7 @@ namespace Core {
                             static_cast<float>(totalUnits);
 
                 return ftxui::window(
-                    ftxui::text("Updating FAISS Indexes") | ftxui::bold,
+                    ftxui::text(settings.Multi ? "Updating FAISS Indexes (multi)" : "Updating FAISS Indexes (single)") | ftxui::bold,
                     ftxui::vbox({
                         ftxui::text(status),
                         ftxui::separator(),
@@ -118,23 +104,20 @@ namespace Core {
 
             UI::Get().Refresh();
 
-            for (const auto window : inputWindows) {
-                for (std::size_t segment = 0; segment < TOTAL_SEGMENTS; ++segment) {
-                    if (REUSE_EXISTING_INDEXES && HalfHourMultiIndex::FilesExist(segment * RECORDS_PER_HALF_HOUR,window,&training)) {
-                        UI::Get().Update([&]{ completedUnits += totalDays * 2; });
-                        continue;
-                    }
-                    training.BuildSegment(window,segment,[&](const std::string& date, bool indexing) {
-                        UI::Get().Update([&] {
-                            currentWindow = std::format("{}s",window);
-                            currentSegment = std::format("{} / {}",segment+1,TOTAL_SEGMENTS);
-                            currentDate = date;
-                            status = indexing ? "Indexing one-second anchors" : "Calculating magnitude statistics";
-                            ++completedUnits;
-                        });
-                    });
-                }
-            }
+            const TrainingCorpus training(settings.TrainingFrom, settings.Cutoff);
+            UI::Get().Update([&] {
+                for (const auto& shape : shapes) totalUnits += training.Days.size() * shape.SegmentCount() * 2;
+            });
+            training.Rebuild(settings, [&](const IndexDefinition& index, std::size_t segment, const std::string& date, bool indexing) {
+                UI::Get().Update([&] {
+                    currentWindow = std::format("{} ({}s / {}s)", index.Name, index.Shape.WindowSeconds, index.Shape.BucketSeconds);
+                    currentSegment = std::format("{} / {}", segment + 1, index.Shape.SegmentCount());
+                    currentDate = date;
+                    status = indexing ? "Indexing one-second anchors" : "Calculating magnitude statistics";
+                    ++completedUnits;
+                });
+            });
+            Logger::Info("Finished updating FAISS indexes", true);
             UI::Get().Update([&] {
                 status = "Finished updating FAISS indexes";
                 currentDate.clear();

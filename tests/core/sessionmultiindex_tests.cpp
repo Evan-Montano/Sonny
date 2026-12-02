@@ -1,3 +1,4 @@
+#include "../indexfixtures.hpp"
 // sessionmultiindex_tests.cpp
 // Tests for SessionMultiIndex (searching every half-hour segment of an input window as one) and the
 // input-window selection settings in inputconfig.hpp.
@@ -32,7 +33,7 @@ namespace {
     using Core::HalfHourIndex;
     using Core::SessionMultiIndex;
 
-    constexpr std::size_t WINDOW = Core::INPUT_WINDOW_CONFIGURATIONS.front();
+    constexpr std::size_t WINDOW = Fixtures::Windows.front();
 
     std::array<char, 8> Day(const std::string& yyyymmdd) {
         std::array<char, 8> day{};
@@ -64,7 +65,7 @@ namespace {
      * @brief An index holding every segment that exists on disk.
      */
     SessionMultiIndex LoadEverySegment() {
-        SessionMultiIndex index(WINDOW);
+        SessionMultiIndex index(Fixtures::Shape(WINDOW));
         index.LoadSegments(SessionMultiIndex::SelectSegments(0, SessionMultiIndex::SEGMENT_COUNT));
         return index;
     }
@@ -133,7 +134,7 @@ protected:
     ) {
         const std::size_t segmentStart = segment * SessionMultiIndex::SECONDS_PER_SEGMENT;
 
-        Core::HalfHourMultiIndex index(segmentStart, WINDOW);
+        Core::HalfHourMultiIndex index(segmentStart, Fixtures::Shape(WINDOW));
         index.SetNormalizationParameters(parameters);
 
         for (const StoredWindow& window : windows) {
@@ -160,35 +161,6 @@ protected:
 
 // ============================================================ //
 // INPUT WINDOW SELECTION
-// ============================================================ //
-
-TEST(InputWindowSelectionTests, SingleWindowModeSelectsOnlyTheConfiguredWindow) {
-    for (const std::size_t window : Core::INPUT_WINDOW_CONFIGURATIONS) {
-        EXPECT_EQ(Core::SelectInputWindows(false, window), std::vector<std::size_t>{window});
-    }
-}
-
-TEST(InputWindowSelectionTests, SingleWindowModeRejectsAnUnconfiguredWindow) {
-    EXPECT_THROW(Core::SelectInputWindows(false, 25), std::invalid_argument);
-}
-
-TEST(InputWindowSelectionTests, AllWindowsModeSelectsEveryConfiguredWindowInOrder) {
-    const std::vector<std::size_t> expected{60, 120, 180, 300, 600};
-
-    // The selected window is ignored while every window runs.
-    EXPECT_EQ(Core::SelectInputWindows(true, Core::INPUT_WINDOW_CONFIGURATIONS.back()), expected);
-    EXPECT_EQ(Core::SelectInputWindows(true, Core::INPUT_WINDOW_CONFIGURATIONS.front()), expected);
-}
-
-TEST(InputWindowSelectionTests, ActiveWindowsFollowTheConfiguredSettings) {
-    EXPECT_EQ(
-        Core::ActiveInputWindows(),
-        Core::SelectInputWindows(Core::USE_ALL_INPUT_WINDOWS, Core::SELECTED_INPUT_WINDOW_SECONDS)
-    );
-}
-
-// ============================================================ //
-// SEGMENT SELECTION
 // ============================================================ //
 
 TEST(SegmentSelectionTests, ChoosesTheSegmentsNearestTheTimeOfDay) {
@@ -512,8 +484,8 @@ TEST_F(SessionMultiIndexTests, MagnitudeDistancesAreComparedOnOneScaleAcrossSegm
     // As reported by each segment, the volatile segment's distance is 100 times smaller than its raw
     // distance, so the farther window looks nearer. This is why raw distances cannot be pooled.
     {
-        const Core::HalfHourMultiIndex quietIndex(1 * SessionMultiIndex::SECONDS_PER_SEGMENT, WINDOW);
-        const Core::HalfHourMultiIndex volatileIndex(4 * SessionMultiIndex::SECONDS_PER_SEGMENT, WINDOW);
+        const Core::HalfHourMultiIndex quietIndex(1 * SessionMultiIndex::SECONDS_PER_SEGMENT, Fixtures::Shape(WINDOW));
+        const Core::HalfHourMultiIndex volatileIndex(4 * SessionMultiIndex::SECONDS_PER_SEGMENT, Fixtures::Shape(WINDOW));
 
         const float quietDistance = quietIndex.Query(Flat(1.0f), 1).MagnitudeResults.front().Distance;
         const float volatileDistance = volatileIndex.Query(Flat(1.0f), 1).MagnitudeResults.front().Distance;
@@ -577,7 +549,7 @@ TEST_F(SessionMultiIndexTests, SegmentWithoutAStandardDeviationIsLeftOutOfMagnit
 TEST_F(SessionMultiIndexTests, NothingIsLoadedUntilSegmentsAreRequested) {
     BuildSegment(0, {{.Records = Flat(1.0f)}});
 
-    const SessionMultiIndex index(WINDOW);
+    const SessionMultiIndex index(Fixtures::Shape(WINDOW));
 
     EXPECT_EQ(index.LoadedSegmentCount(), 0u);
     EXPECT_TRUE(index.Query(Flat(1.0f), 5).MagnitudeResults.empty());
@@ -590,7 +562,7 @@ TEST_F(SessionMultiIndexTests, LoadsAndSearchesOnlyTheRequestedSegments) {
         BuildSegment(segment, {{.Records = Flat(1.0f + static_cast<float>(segment))}});
     }
 
-    SessionMultiIndex index(WINDOW);
+    SessionMultiIndex index(Fixtures::Shape(WINDOW));
     index.LoadSegments(Segments(5, 8));
 
     EXPECT_EQ(index.LoadedSegments(), Segments(5, 8));
@@ -615,7 +587,7 @@ TEST_F(SessionMultiIndexTests, MovingTheLoadedSegmentsReleasesTheOldAndLoadsTheN
         BuildSegment(segment, {{.Records = Flat(1.0f + static_cast<float>(segment))}});
     }
 
-    SessionMultiIndex index(WINDOW);
+    SessionMultiIndex index(Fixtures::Shape(WINDOW));
 
     index.LoadSegments(Segments(0, 2));
     EXPECT_EQ(index.LoadedSegments(), Segments(0, 2));
@@ -641,7 +613,7 @@ TEST_F(SessionMultiIndexTests, CommonMagnitudeScaleFollowsTheLoadedSegments) {
     BuildSegment(1, {{.Records = Flat(1.2f)}}, MakeParameters(0.0, 1.0));
     BuildSegment(4, {{.Records = Flat(1.5f)}}, MakeParameters(0.0, 10.0));
 
-    SessionMultiIndex index(WINDOW);
+    SessionMultiIndex index(Fixtures::Shape(WINDOW));
 
     // Alone, a segment is its own reference: its distances are exactly what it reports itself.
     index.LoadSegments(Segments(4, 4));
@@ -660,7 +632,7 @@ TEST_F(SessionMultiIndexTests, CommonMagnitudeScaleFollowsTheLoadedSegments) {
 }
 
 TEST_F(SessionMultiIndexTests, RejectsSegmentsOutsideTheSession) {
-    SessionMultiIndex index(WINDOW);
+    SessionMultiIndex index(Fixtures::Shape(WINDOW));
 
     EXPECT_THROW(index.LoadSegments(std::vector<std::size_t>{SessionMultiIndex::SEGMENT_COUNT}), std::out_of_range);
     EXPECT_EQ(index.LoadedSegmentCount(), 0u);
@@ -715,7 +687,7 @@ TEST_F(SessionMultiIndexTests, MissingSegmentsAreSkippedAndNeverCreated) {
     // Constructing an index for a missing segment would save an empty one on destruction.
     EXPECT_FALSE(std::filesystem::exists(std::format("storage/indexes/{}s/m/1000-1030.index", WINDOW)));
     EXPECT_FALSE(std::filesystem::exists(std::format("storage/indexes/{}s/d/1530-1600.index", WINDOW)));
-    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(1 * SessionMultiIndex::SECONDS_PER_SEGMENT, WINDOW));
+    EXPECT_FALSE(Core::HalfHourMultiIndex::FilesExist(1 * SessionMultiIndex::SECONDS_PER_SEGMENT, Fixtures::Shape(WINDOW)));
 }
 
 TEST_F(SessionMultiIndexTests, SegmentMissingOneOfItsFilesIsSkippedWhole) {

@@ -6,7 +6,7 @@
 #include "onesecondaggregator.hpp"
 
 #include <algorithm>
-#include <array>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -14,18 +14,6 @@
 #include <string>
 
 namespace Runtime {
-
-    /**
-     * @brief Seconds after the forecast at which predicted and actual cumulative moves are compared.
-     */
-    inline constexpr auto PredictionEvaluationHorizons = std::to_array<std::size_t>({
-        5, 10, 15, 30, 60, 90, 120, 180
-    });
-
-    /**
-     * @brief Largest horizon retained after the input portion of every live snapshot.
-     */
-    inline constexpr std::size_t PredictionEvaluationWindow = std::ranges::max(PredictionEvaluationHorizons);
 
     /**
      * @brief A forecast as submitted for scoring.
@@ -44,9 +32,9 @@ namespace Runtime {
         std::size_t HistoricalMatches{};
 
         /**
-         * @brief Predicted cumulative midpoint change at each PredictionEvaluationHorizons entry.
+         * @brief Predicted cumulative midpoint change at each configured horizon.
          */
-        std::array<double, PredictionEvaluationHorizons.size()> CumulativeChanges{};
+        std::vector<double> CumulativeChanges{};
     };
 
     /**
@@ -82,7 +70,7 @@ namespace Runtime {
          */
         std::size_t ObservedSeconds{};
 
-        std::array<PredictionHorizonEvaluation, PredictionEvaluationHorizons.size()> Horizons{};
+        std::vector<PredictionHorizonEvaluation> Horizons{};
     };
 
     /**
@@ -101,11 +89,11 @@ namespace Runtime {
          */
         static PredictionEvaluationReport Evaluate(
             const PredictionForecast& forecast,
-            std::span<const LiveRecord> future
+            std::span<const LiveRecord> future, std::span<const std::size_t> horizons, double flatEpsilon
         );
 
         /** @brief Format a held-out evaluation as a log-friendly table. */
-        static const char* DirectionResult(double predicted, double actual);
-        static std::string FormatReport(const PredictionEvaluationReport& report);
+        static const char* DirectionResult(double predicted, double actual, double flatEpsilon);
+        static std::string FormatReport(const PredictionEvaluationReport& report, double flatEpsilon);
     };
 }

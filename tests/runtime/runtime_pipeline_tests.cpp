@@ -1,3 +1,4 @@
+#include "../indexfixtures.hpp"
 // runtime_pipeline_tests.cpp
 // Tests for the live pipeline stages: session clock, one-second aggregation, rolling window, historical futures,
 // forecasting, and the prediction experiment that ties them to the indexes.
@@ -59,7 +60,7 @@ namespace {
 
         Runtime::OneSecondAggregator Aggregator{
             [this](const Runtime::LiveRecord& record) { Records.push_back(record); },
-            [this] { ++Resets; }
+            [this] { ++Resets; }, 5
         };
 
         // METHODS
@@ -166,7 +167,7 @@ TEST(OneSecondAggregatorTests, LongInterruptionsResetInsteadOfFillingTheGap) {
     harness.Send(2, 100.20);
     const std::size_t recordsBeforeGap = harness.Records.size();
 
-    harness.Send(2 + Runtime::OneSecondAggregator::MAX_CARRIED_FORWARD_SECONDS + 2, 101.00);
+    harness.Send(2 + 5 + 2, 101.00);
 
     EXPECT_EQ(harness.Resets, 1);
     EXPECT_EQ(harness.Records.size(), recordsBeforeGap);
@@ -207,48 +208,48 @@ TEST(OneSecondAggregatorTests, IgnoresQuotesFromAnEarlierSecond) {
 // ========== LIVE INPUT WINDOW ========== //
 
 TEST(LiveInputWindowTests, WaitsForInputAndFutureBeforeTakingOneSnapshot) {
-    Runtime::LiveInputWindow window;
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
 
-    for (std::size_t second = 0; second < Runtime::LiveInputWindow::CAPACITY - 1; ++second) {
+    for (std::size_t second = 0; second < (Fixtures::Windows.front() + Fixtures::Horizons.back()) - 1; ++second) {
         EXPECT_EQ(window.Push(MakeLiveRecord(second, static_cast<float>(second))), second + 1);
         EXPECT_FALSE(window.TakeSnapshotIfUpdated().has_value());
     }
-    window.Push(MakeLiveRecord(Runtime::LiveInputWindow::CAPACITY - 1, 99.0f));
+    window.Push(MakeLiveRecord((Fixtures::Windows.front() + Fixtures::Horizons.back()) - 1, 99.0f));
 
     const auto snapshot = window.TakeSnapshotIfUpdated();
     ASSERT_TRUE(snapshot.has_value());
-    ASSERT_EQ(snapshot->Records.size(), Core::LIVE_INPUT_WINDOW_SECONDS);
+    ASSERT_EQ(snapshot->Records.size(), Fixtures::Windows.front());
     EXPECT_FLOAT_EQ(snapshot->Records.front().MidDelta, 0.0f);
-    EXPECT_FLOAT_EQ(snapshot->Records.back().MidDelta, Core::LIVE_INPUT_WINDOW_SECONDS - 1);
-    EXPECT_EQ(snapshot->LastTimestampMs, (Core::LIVE_INPUT_WINDOW_SECONDS - 1) * 1000);
-    EXPECT_EQ(snapshot->Future.front().TimestampMs, Core::LIVE_INPUT_WINDOW_SECONDS * 1000);
-    EXPECT_FLOAT_EQ(snapshot->Future.front().Record.MidDelta, Core::LIVE_INPUT_WINDOW_SECONDS);
+    EXPECT_FLOAT_EQ(snapshot->Records.back().MidDelta, Fixtures::Windows.front() - 1);
+    EXPECT_EQ(snapshot->LastTimestampMs, (Fixtures::Windows.front() - 1) * 1000);
+    EXPECT_EQ(snapshot->Future.front().TimestampMs, Fixtures::Windows.front() * 1000);
+    EXPECT_FLOAT_EQ(snapshot->Future.front().Record.MidDelta, Fixtures::Windows.front());
     EXPECT_FLOAT_EQ(snapshot->Future.back().Record.MidDelta, 99.0f);
-    EXPECT_EQ(snapshot->Future.back().TimestampMs, (Runtime::LiveInputWindow::CAPACITY - 1) * 1000);
+    EXPECT_EQ(snapshot->Future.back().TimestampMs, ((Fixtures::Windows.front() + Fixtures::Horizons.back()) - 1) * 1000);
     EXPECT_FALSE(window.TakeSnapshotIfUpdated().has_value());
 }
 
 TEST(LiveInputWindowTests, RollsTheInputFutureBoundaryAndKeepsEarlierSnapshotsImmutable) {
-    Runtime::LiveInputWindow window;
-    for (std::size_t second = 0; second < Runtime::LiveInputWindow::CAPACITY; ++second) {
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
+    for (std::size_t second = 0; second < (Fixtures::Windows.front() + Fixtures::Horizons.back()); ++second) {
         window.Push(MakeLiveRecord(second, static_cast<float>(second)));
     }
     const auto first = window.TakeSnapshotIfUpdated();
     ASSERT_TRUE(first.has_value());
 
-    auto unobserved = MakeLiveRecord(Runtime::LiveInputWindow::CAPACITY, -1.0f);
+    auto unobserved = MakeLiveRecord((Fixtures::Windows.front() + Fixtures::Horizons.back()), -1.0f);
     unobserved.Observed = false;
-    EXPECT_EQ(window.Push(unobserved), Runtime::LiveInputWindow::CAPACITY);
+    EXPECT_EQ(window.Push(unobserved), (Fixtures::Windows.front() + Fixtures::Horizons.back()));
     const auto next = window.TakeSnapshotIfUpdated();
     ASSERT_TRUE(next.has_value());
     EXPECT_FLOAT_EQ(next->Records.front().MidDelta, 1.0f);
-    EXPECT_FLOAT_EQ(next->Records.back().MidDelta, Core::LIVE_INPUT_WINDOW_SECONDS);
-    EXPECT_EQ(next->LastTimestampMs, Core::LIVE_INPUT_WINDOW_SECONDS * 1000);
-    EXPECT_EQ(next->Future.front().TimestampMs, (Core::LIVE_INPUT_WINDOW_SECONDS + 1) * 1000);
+    EXPECT_FLOAT_EQ(next->Records.back().MidDelta, Fixtures::Windows.front());
+    EXPECT_EQ(next->LastTimestampMs, Fixtures::Windows.front() * 1000);
+    EXPECT_EQ(next->Future.front().TimestampMs, (Fixtures::Windows.front() + 1) * 1000);
     EXPECT_FALSE(next->Future.back().Observed);
     EXPECT_FLOAT_EQ(first->Records.front().MidDelta, 0.0f);
     EXPECT_TRUE(first->Future.back().Observed);
-    EXPECT_EQ(first->Future.back().TimestampMs, (Runtime::LiveInputWindow::CAPACITY - 1) * 1000);
+    EXPECT_EQ(first->Future.back().TimestampMs, ((Fixtures::Windows.front() + Fixtures::Horizons.back()) - 1) * 1000);
 
     window.Clear();
     EXPECT_FALSE(window.TakeSnapshotIfUpdated().has_value());
@@ -256,7 +257,7 @@ TEST(LiveInputWindowTests, RollsTheInputFutureBoundaryAndKeepsEarlierSnapshotsIm
 }
 
 TEST(LiveInputWindowTests, NonConsecutiveRecordClearsTheWindow) {
-    Runtime::LiveInputWindow window;
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
 
     window.Push(MakeLiveRecord(10));
     window.Push(MakeLiveRecord(11));
@@ -265,18 +266,18 @@ TEST(LiveInputWindowTests, NonConsecutiveRecordClearsTheWindow) {
 }
 
 TEST(LiveInputWindowTests, GapDiscardsBothInputAndFutureUntilTheEntireWindowRefills) {
-    Runtime::LiveInputWindow window;
-    for (std::size_t second = 0; second < Runtime::LiveInputWindow::CAPACITY; ++second) {
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
+    for (std::size_t second = 0; second < (Fixtures::Windows.front() + Fixtures::Horizons.back()); ++second) {
         window.Push(MakeLiveRecord(second, -1.0f));
     }
     ASSERT_TRUE(window.TakeSnapshotIfUpdated().has_value());
 
-    const auto firstNewSecond = static_cast<std::int64_t>(Runtime::LiveInputWindow::CAPACITY + 10);
+    const auto firstNewSecond = static_cast<std::int64_t>((Fixtures::Windows.front() + Fixtures::Horizons.back()) + 10);
     EXPECT_EQ(window.Push(MakeLiveRecord(firstNewSecond, 1.0f)), 1u);
     EXPECT_FALSE(window.TakeSnapshotIfUpdated().has_value());
-    for (std::size_t i = 1; i < Runtime::LiveInputWindow::CAPACITY; ++i) {
+    for (std::size_t i = 1; i < (Fixtures::Windows.front() + Fixtures::Horizons.back()); ++i) {
         window.Push(MakeLiveRecord(firstNewSecond + i, 1.0f));
-        if (i + 1 < Runtime::LiveInputWindow::CAPACITY) {
+        if (i + 1 < (Fixtures::Windows.front() + Fixtures::Horizons.back())) {
             EXPECT_FALSE(window.TakeSnapshotIfUpdated().has_value());
         }
     }
@@ -285,7 +286,7 @@ TEST(LiveInputWindowTests, GapDiscardsBothInputAndFutureUntilTheEntireWindowRefi
     ASSERT_TRUE(snapshot.has_value());
     for (const auto& record : snapshot->Records) EXPECT_FLOAT_EQ(record.MidDelta, 1.0f);
     for (const auto& record : snapshot->Future) EXPECT_FLOAT_EQ(record.Record.MidDelta, 1.0f);
-    EXPECT_EQ(snapshot->LastTimestampMs, (firstNewSecond + Core::LIVE_INPUT_WINDOW_SECONDS - 1) * 1000);
+    EXPECT_EQ(snapshot->LastTimestampMs, (firstNewSecond + Fixtures::Windows.front() - 1) * 1000);
     EXPECT_EQ(snapshot->Future.front().TimestampMs, snapshot->LastTimestampMs + 1000);
 }
 
@@ -293,39 +294,39 @@ TEST(LiveInputWindowTests, GapDiscardsBothInputAndFutureUntilTheEntireWindowRefi
 
 TEST(PredictionAnalyticsTests, ImmediatelyScoresTheCapturedSecondsAfterTheInputAnchor) {
     Runtime::PredictionForecast forecast{.AsOfTimestampMs = 100'990, .HistoricalMatches = 8};
-    forecast.CumulativeChanges.fill(0.02);
-    std::array<Runtime::LiveRecord, Runtime::PredictionEvaluationWindow> future{};
+    forecast.CumulativeChanges.assign(Fixtures::Horizons.size(), 0.02);
+    std::array<Runtime::LiveRecord, Fixtures::Horizons.back()> future{};
     for (std::size_t i = 0; i < future.size(); ++i) {
         // Binary-exact deltas keep the longer cumulative sums free of float rounding noise.
         future[i] = MakeLiveRecord(101 + i, 0.015625f * static_cast<float>(i + 1));
         future[i].TimestampMs += static_cast<std::int64_t>((i * 100) % 1000);
     }
 
-    const auto report = Runtime::PredictionAnalytics::Evaluate(forecast, future);
+    const auto report = Runtime::PredictionAnalytics::Evaluate(forecast, future, Fixtures::Horizons, 0.0005);
     EXPECT_EQ(report.Forecast.AsOfTimestampMs, forecast.AsOfTimestampMs);
     EXPECT_EQ(report.Forecast.CumulativeChanges, forecast.CumulativeChanges);
-    EXPECT_EQ(report.ObservedSeconds, Runtime::PredictionEvaluationWindow);
+    EXPECT_EQ(report.ObservedSeconds, Fixtures::Horizons.back());
     for (const auto& evaluation : report.Horizons) {
         const double horizon = static_cast<double>(evaluation.HorizonSeconds);
         ASSERT_TRUE(evaluation.ActualChange.has_value());
         EXPECT_DOUBLE_EQ(*evaluation.ActualChange, 0.015625 * horizon * (horizon + 1) / 2);
         EXPECT_EQ(evaluation.ObservedSeconds, evaluation.HorizonSeconds);
     }
-    const auto text = Runtime::PredictionAnalytics::FormatReport(report);
+    const auto text = Runtime::PredictionAnalytics::FormatReport(report, 0.0005);
     EXPECT_NE(text.find("Held-out evaluation @"), std::string::npos);
     EXPECT_EQ(text.find("INCOMPLETE"), std::string::npos);
 }
 
 TEST(PredictionAnalyticsTests, CarriedForwardSecondsMakeOnlyTheirAffectedHorizonsIncomplete) {
-    Runtime::PredictionForecast forecast{.AsOfTimestampMs = 100'000};
-    std::array<Runtime::LiveRecord, Runtime::PredictionEvaluationWindow> future{};
+    Runtime::PredictionForecast forecast{.AsOfTimestampMs = 100'000, .CumulativeChanges = std::vector<double>(Fixtures::Horizons.size())};
+    std::array<Runtime::LiveRecord, Fixtures::Horizons.back()> future{};
     for (std::size_t i = 0; i < future.size(); ++i) {
         future[i] = MakeLiveRecord(101 + i, 0.01f);
     }
     future[2].Observed = false;
     future[2].Record.MidDelta = 0.0f;
 
-    const auto report = Runtime::PredictionAnalytics::Evaluate(forecast, future);
+    const auto report = Runtime::PredictionAnalytics::Evaluate(forecast, future, Fixtures::Horizons, 0.0005);
     EXPECT_EQ(report.ObservedSeconds, future.size() - 1);
     for (const auto& evaluation : report.Horizons) {
         if (evaluation.HorizonSeconds < 3) {
@@ -336,18 +337,18 @@ TEST(PredictionAnalyticsTests, CarriedForwardSecondsMakeOnlyTheirAffectedHorizon
             EXPECT_EQ(evaluation.ObservedSeconds, evaluation.HorizonSeconds - 1);
         }
     }
-    EXPECT_NE(Runtime::PredictionAnalytics::FormatReport(report).find("INCOMPLETE"), std::string::npos);
+    EXPECT_NE(Runtime::PredictionAnalytics::FormatReport(report, 0.0005).find("INCOMPLETE"), std::string::npos);
 }
 
 TEST(PredictionAnalyticsTests, FiveSecondSnapshotsEvaluateOverlappingFuturesIndependently) {
-    Runtime::LiveInputWindow window;
-    for (std::size_t second = 0; second < Runtime::LiveInputWindow::CAPACITY; ++second) {
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
+    for (std::size_t second = 0; second < (Fixtures::Windows.front() + Fixtures::Horizons.back()); ++second) {
         window.Push(MakeLiveRecord(second, static_cast<float>(second)));
     }
     const auto first = window.TakeSnapshotIfUpdated();
     ASSERT_TRUE(first.has_value());
-    for (std::size_t second = Runtime::LiveInputWindow::CAPACITY;
-         second < Runtime::LiveInputWindow::CAPACITY + 5; ++second) {
+    for (std::size_t second = (Fixtures::Windows.front() + Fixtures::Horizons.back());
+         second < (Fixtures::Windows.front() + Fixtures::Horizons.back()) + 5; ++second) {
         window.Push(MakeLiveRecord(second, static_cast<float>(second)));
     }
     const auto second = window.TakeSnapshotIfUpdated();
@@ -357,7 +358,7 @@ TEST(PredictionAnalyticsTests, FiveSecondSnapshotsEvaluateOverlappingFuturesInde
 
     for (const auto* snapshot : {&*first, &*second}) {
         const auto report = Runtime::PredictionAnalytics::Evaluate(
-            Runtime::PredictionForecast{.AsOfTimestampMs = snapshot->LastTimestampMs}, snapshot->Future);
+            Runtime::PredictionForecast{.AsOfTimestampMs = snapshot->LastTimestampMs, .CumulativeChanges = std::vector<double>(Fixtures::Horizons.size())}, snapshot->Future, Fixtures::Horizons, 0.0005);
         for (const auto& horizon : report.Horizons) {
             const double start = snapshot->LastTimestampMs / 1000 + 1;
             const double count = static_cast<double>(horizon.HorizonSeconds);
@@ -368,20 +369,20 @@ TEST(PredictionAnalyticsTests, FiveSecondSnapshotsEvaluateOverlappingFuturesInde
 }
 
 TEST(PredictionAnalyticsTests, RejectsFutureThatIsShortOverlongOrMisaligned) {
-    Runtime::PredictionForecast forecast{.AsOfTimestampMs = 100'000};
+    Runtime::PredictionForecast forecast{.AsOfTimestampMs = 100'000, .CumulativeChanges = std::vector<double>(Fixtures::Horizons.size())};
     std::vector<Runtime::LiveRecord> future;
-    for (std::size_t i = 0; i <= Runtime::PredictionEvaluationWindow; ++i) {
+    for (std::size_t i = 0; i <= Fixtures::Horizons.back(); ++i) {
         future.push_back(MakeLiveRecord(101 + i));
     }
     const std::span<const Runtime::LiveRecord> records(future);
-    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, records.first(Runtime::PredictionEvaluationWindow - 1)), std::invalid_argument);
-    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, records), std::invalid_argument);
-    future.resize(Runtime::PredictionEvaluationWindow);
+    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, records.first(Fixtures::Horizons.back() - 1), Fixtures::Horizons, 0.0005), std::invalid_argument);
+    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, records, Fixtures::Horizons, 0.0005), std::invalid_argument);
+    future.resize(Fixtures::Horizons.back());
     future.front().TimestampMs = forecast.AsOfTimestampMs;
-    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, future), std::invalid_argument);
+    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, future, Fixtures::Horizons, 0.0005), std::invalid_argument);
     future.front().TimestampMs += 1000;
     future[2].TimestampMs += 1000;
-    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, future), std::invalid_argument);
+    EXPECT_THROW(Runtime::PredictionAnalytics::Evaluate(forecast, future, Fixtures::Horizons, 0.0005), std::invalid_argument);
 }
 
 // ========== HISTORICAL RECORD STORE ========== //
@@ -451,16 +452,16 @@ TEST(ForecastTests, MagnitudeDoesNotCancelWhenMatchesDisagree) {
     // Two magnitude matches moving equally far in opposite directions: the old signed average was 0.
     Runtime::HistoricalMatch up{.Weight = 3.0};
     Runtime::HistoricalMatch down{.Weight = 1.0};
-    up.MidDeltas.fill(0.01);
-    down.MidDeltas.fill(-0.01);
+    up.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
+    down.MidDeltas.assign(Fixtures::Horizons.back(), -0.01);
 
     // Direction comes only from the direction matches, which all move up.
     Runtime::HistoricalMatch directionUp{.Weight = 1.0};
-    directionUp.MidDeltas.fill(0.02);
+    directionUp.MidDeltas.assign(Fixtures::Horizons.back(), 0.02);
 
     const std::vector<Runtime::HistoricalMatch> magnitudeMatches{up, down};
     const std::vector<Runtime::HistoricalMatch> directionMatches{directionUp, directionUp};
-    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 1234);
+    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 1234, Fixtures::Horizons, 0.0005);
 
     EXPECT_EQ(summary.Forecast.AsOfTimestampMs, 1234);
     EXPECT_EQ(summary.Forecast.HistoricalMatches, 2u);
@@ -469,8 +470,8 @@ TEST(ForecastTests, MagnitudeDoesNotCancelWhenMatchesDisagree) {
     EXPECT_NEAR(summary.MagnitudeEffectiveMatches, 16.0 / 10.0, 1e-9);
     EXPECT_NEAR(summary.DirectionEffectiveMatches, 2.0, 1e-9);
 
-    for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
-        const double horizon = static_cast<double>(Runtime::PredictionEvaluationHorizons[i]);
+    for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
+        const double horizon = static_cast<double>(Fixtures::Horizons[i]);
 
         // Both magnitude paths move 0.01h in absolute terms, so the expected magnitude is 0.01h,
         // and the direction matches unanimously vote up.
@@ -482,19 +483,19 @@ TEST(ForecastTests, MagnitudeDoesNotCancelWhenMatchesDisagree) {
 
 TEST(ForecastTests, DirectionFollowsTheWeightedVote) {
     Runtime::HistoricalMatch magnitude{.Weight = 1.0};
-    magnitude.MidDeltas.fill(0.01);
+    magnitude.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
 
     Runtime::HistoricalMatch down{.Weight = 3.0};
     Runtime::HistoricalMatch up{.Weight = 1.0};
-    down.MidDeltas.fill(-0.01);
-    up.MidDeltas.fill(0.05);
+    down.MidDeltas.assign(Fixtures::Horizons.back(), -0.01);
+    up.MidDeltas.assign(Fixtures::Horizons.back(), 0.05);
 
     const std::vector<Runtime::HistoricalMatch> magnitudeMatches{magnitude};
     const std::vector<Runtime::HistoricalMatch> directionMatches{down, up};
-    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0);
+    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0, Fixtures::Horizons, 0.0005);
 
-    for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
-        const double horizon = static_cast<double>(Runtime::PredictionEvaluationHorizons[i]);
+    for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
+        const double horizon = static_cast<double>(Fixtures::Horizons[i]);
 
         // Votes are signs, not sizes: (3 × −1 + 1 × +1) / 4 = −0.5, despite "up" moving further.
         EXPECT_NEAR(summary.DirectionAgreement[i], -0.5, 1e-9);
@@ -504,18 +505,18 @@ TEST(ForecastTests, DirectionFollowsTheWeightedVote) {
 
 TEST(ForecastTests, SplitDirectionVoteForecastsNoChange) {
     Runtime::HistoricalMatch magnitude{.Weight = 1.0};
-    magnitude.MidDeltas.fill(0.01);
+    magnitude.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
 
     Runtime::HistoricalMatch up{.Weight = 1.0};
     Runtime::HistoricalMatch down{.Weight = 1.0};
-    up.MidDeltas.fill(0.01);
-    down.MidDeltas.fill(-0.01);
+    up.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
+    down.MidDeltas.assign(Fixtures::Horizons.back(), -0.01);
 
     const std::vector<Runtime::HistoricalMatch> magnitudeMatches{magnitude};
     const std::vector<Runtime::HistoricalMatch> directionMatches{up, down};
-    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0);
+    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0, Fixtures::Horizons, 0.0005);
 
-    for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
+    for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
         EXPECT_DOUBLE_EQ(summary.DirectionAgreement[i], 0.0);
         EXPECT_DOUBLE_EQ(summary.Forecast.CumulativeChanges[i], 0.0);
         EXPECT_GT(summary.ExpectedMagnitudes[i], 0.0);
@@ -524,27 +525,27 @@ TEST(ForecastTests, SplitDirectionVoteForecastsNoChange) {
 
 TEST(ForecastTests, FlatDirectionMatchesDoNotVote) {
     Runtime::HistoricalMatch magnitude{.Weight = 1.0};
-    magnitude.MidDeltas.fill(0.01);
+    magnitude.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
 
     // Cumulative moves below FLAT_MOVE_EPSILON count as flat for every horizon.
     Runtime::HistoricalMatch flat{.Weight = 10.0};
-    flat.MidDeltas.fill(Runtime::FLAT_MOVE_EPSILON / (2 * Runtime::PredictionEvaluationWindow));
+    flat.MidDeltas.assign(Fixtures::Horizons.back(), 0.0005 / (2 * Fixtures::Horizons.back()));
     Runtime::HistoricalMatch up{.Weight = 1.0};
-    up.MidDeltas.fill(0.01);
+    up.MidDeltas.assign(Fixtures::Horizons.back(), 0.01);
 
     const std::vector<Runtime::HistoricalMatch> magnitudeMatches{magnitude};
     const std::vector<Runtime::HistoricalMatch> directionMatches{flat, up};
-    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0);
+    const Runtime::ForecastSummary summary = Runtime::BuildForecast(magnitudeMatches, directionMatches, 0, Fixtures::Horizons, 0.0005);
 
-    for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
+    for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
         EXPECT_NEAR(summary.DirectionAgreement[i], 1.0 / 11.0, 1e-9);
         EXPECT_GT(summary.Forecast.CumulativeChanges[i], 0.0);
     }
 }
 
 TEST(ForecastTests, CloserMatchesWeighMore) {
-    EXPECT_GT(Runtime::MatchWeight(0.5f), Runtime::MatchWeight(1.0f));
-    EXPECT_TRUE(std::isfinite(Runtime::MatchWeight(0.0f)));
+    EXPECT_GT(Runtime::MatchWeight(0.5f, 1e-6, 2), Runtime::MatchWeight(1.0f, 1e-6, 2));
+    EXPECT_TRUE(std::isfinite(Runtime::MatchWeight(0.0f, 1e-6, 2)));
 
     EXPECT_GT(Runtime::DirectionMatchWeight(0.0f), Runtime::DirectionMatchWeight(1.0f));
     EXPECT_DOUBLE_EQ(Runtime::DirectionMatchWeight(0.0f), 1.0);
@@ -554,8 +555,8 @@ TEST(ForecastTests, RejectsEmptyMatches) {
     Runtime::HistoricalMatch match{.Weight = 1.0};
     const std::vector<Runtime::HistoricalMatch> matches{match};
 
-    EXPECT_THROW(Runtime::BuildForecast({}, matches, 0), std::invalid_argument);
-    EXPECT_THROW(Runtime::BuildForecast(matches, {}, 0), std::invalid_argument);
+    EXPECT_THROW(Runtime::BuildForecast({}, matches, 0, Fixtures::Horizons, 0.0005), std::invalid_argument);
+    EXPECT_THROW(Runtime::BuildForecast(matches, {}, 0, Fixtures::Horizons, 0.0005), std::invalid_argument);
 }
 
 // ========== PREDICTION EXPERIMENT ========== //
@@ -569,8 +570,8 @@ class PredictionExperimentTests : public ::testing::Test {
 protected:
     // MEMBERS
 
-    static constexpr std::size_t WINDOW = Core::INPUT_WINDOW_CONFIGURATIONS.front();
-    static constexpr std::size_t OTHER_WINDOW = Core::INPUT_WINDOW_CONFIGURATIONS[1];
+    static constexpr std::size_t WINDOW = Fixtures::Windows.front();
+    static constexpr std::size_t OTHER_WINDOW = Fixtures::Windows[1];
     static constexpr std::size_t SEGMENT_COUNT = Core::SessionMultiIndex::SEGMENT_COUNT;
     static constexpr std::size_t SECONDS_PER_SEGMENT = Core::SessionMultiIndex::SECONDS_PER_SEGMENT;
 
@@ -642,7 +643,7 @@ protected:
                 );
             };
 
-            Core::HalfHourMultiIndex index(segmentOffset, inputWindowSeconds);
+            Core::HalfHourMultiIndex index(segmentOffset, Fixtures::Shape(inputWindowSeconds));
 
             Core::NormalizationAccumulator accumulator{};
             for (const auto& [date, records] : Days) {
@@ -674,7 +675,7 @@ protected:
         const std::size_t historicalLastSecond,
         const std::size_t liveLastSecond
     ) {
-        const std::size_t first = historicalLastSecond + 1 - Core::MAX_INPUT_WINDOW_SECONDS;
+        const std::size_t first = historicalLastSecond + 1 - Fixtures::Windows.back();
 
         Runtime::LiveInputWindow::Snapshot snapshot{
             .Records = std::vector<Core::MLRecord>(
@@ -683,6 +684,7 @@ protected:
             ),
             .LastTimestampMs = THURSDAY_OPEN_MS + static_cast<std::int64_t>(liveLastSecond) * 1000
         };
+        snapshot.Future.resize(Fixtures::Horizons.back());
         for (std::size_t i = 0; i < snapshot.Future.size(); ++i) {
             snapshot.Future[i] = Runtime::LiveRecord{
                 .Record = day[historicalLastSecond + 1 + i],
@@ -712,9 +714,9 @@ protected:
     ) {
         std::size_t comparedHorizons = 0;
 
-        for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
+        for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
             double cumulative = 0.0;
-            for (std::size_t second = 1; second <= Runtime::PredictionEvaluationHorizons[i]; ++second) {
+            for (std::size_t second = 1; second <= Fixtures::Horizons[i]; ++second) {
                 cumulative += day[historicalLastSecond + second].MidDelta;
             }
 
@@ -734,8 +736,8 @@ TEST_F(PredictionExperimentTests, SingleWindowModeForecastsOnlyTheSelectedWindow
     BuildIndexes(WINDOW);
     BuildIndexes(OTHER_WINDOW);
 
-    Runtime::PredictionExperiment experiment(Core::SelectInputWindows(false, OTHER_WINDOW), SEGMENT_COUNT);
-    EXPECT_EQ(experiment.InputWindows(), std::vector<std::size_t>{OTHER_WINDOW});
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({OTHER_WINDOW}, SEGMENT_COUNT));
+
 
     const auto rows = experiment.RunSnapshot(MakeSnapshot(Days[0].second, 5000, 5000));
 
@@ -744,8 +746,8 @@ TEST_F(PredictionExperimentTests, SingleWindowModeForecastsOnlyTheSelectedWindow
     ASSERT_TRUE(HasEveryForecast(rows[0]));
 
     // The cap is applied to the pooled matches: each forecast uses exactly its match count.
-    for (std::size_t i = 0; i < Runtime::PREDICTION_MATCH_COUNTS.size(); ++i) {
-        EXPECT_EQ(rows[0][i]->Forecast.HistoricalMatches, Runtime::PREDICTION_MATCH_COUNTS[i]);
+    for (std::size_t i = 0; i < Fixtures::Caps.size(); ++i) {
+        EXPECT_EQ(rows[0][i]->Forecast.HistoricalMatches, Fixtures::Caps[i]);
     }
 }
 
@@ -756,27 +758,25 @@ TEST_F(PredictionExperimentTests, AllWindowsModeForecastsEachConfiguredWindowInd
 
     const Runtime::LiveInputWindow::Snapshot snapshot = MakeSnapshot(Days[0].second, 5000, 5000);
 
-    Runtime::PredictionExperiment allWindows(Core::SelectInputWindows(true, Core::MAX_INPUT_WINDOW_SECONDS), SEGMENT_COUNT);
+    Runtime::PredictionExperiment allWindows(Fixtures::Settings({Fixtures::Windows.begin(), Fixtures::Windows.end()}, SEGMENT_COUNT));
     const auto rows = allWindows.RunSnapshot(snapshot);
 
-    ASSERT_EQ(rows.size(), Core::INPUT_WINDOW_CONFIGURATIONS.size());
-    ASSERT_EQ(allWindows.InputWindows()[0], WINDOW);
-    ASSERT_EQ(allWindows.InputWindows()[1], OTHER_WINDOW);
+    ASSERT_EQ(rows.size(), Fixtures::Windows.size());
 
     // Windows without indexes are unavailable; they do not stop or alter the others.
     EXPECT_TRUE(HasEveryForecast(rows[0]));
     EXPECT_TRUE(HasEveryForecast(rows[1]));
     for (std::size_t window = 2; window < rows.size(); ++window) {
-        EXPECT_TRUE(HasNoForecast(rows[window])) << allWindows.InputWindows()[window] << "s";
+        EXPECT_TRUE(HasNoForecast(rows[window])) << Fixtures::Windows[window] << "s";
     }
 
     // Each window's forecast is exactly what it produces when run alone.
     for (const std::size_t slot : {std::size_t{0}, std::size_t{1}}) {
-        Runtime::PredictionExperiment alone({allWindows.InputWindows()[slot]}, SEGMENT_COUNT);
+        Runtime::PredictionExperiment alone(Fixtures::Settings({Fixtures::Windows[slot]}, SEGMENT_COUNT));
         const auto aloneRows = alone.RunSnapshot(snapshot);
 
         ASSERT_EQ(aloneRows.size(), 1u);
-        for (std::size_t i = 0; i < Runtime::PREDICTION_MATCH_COUNTS.size(); ++i) {
+        for (std::size_t i = 0; i < Fixtures::Caps.size(); ++i) {
             ASSERT_TRUE(aloneRows[0][i].has_value());
             EXPECT_EQ(aloneRows[0][i]->Forecast.CumulativeChanges, rows[slot][i]->Forecast.CumulativeChanges);
         }
@@ -794,7 +794,7 @@ TEST_F(PredictionExperimentTests, MatchesComeFromAnySegmentWhateverTheTimeOfDay)
     const std::vector<Core::MLRecord>& day = Days[1].second;
     const std::size_t historicalLastSecond = 10 * SECONDS_PER_SEGMENT + 700;
 
-    Runtime::PredictionExperiment experiment({WINDOW}, SEGMENT_COUNT);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, SEGMENT_COUNT));
     const auto rows = experiment.RunSnapshot(MakeSnapshot(day, historicalLastSecond, 300));
 
     ASSERT_EQ(rows.size(), 1u);
@@ -804,16 +804,16 @@ TEST_F(PredictionExperimentTests, MatchesComeFromAnySegmentWhateverTheTimeOfDay)
     // forecast's size is the size of what followed that window. It is only found if segment 10 was searched.
     std::size_t comparedHorizons = 0;
 
-    for (std::size_t i = 0; i < Runtime::PredictionEvaluationHorizons.size(); ++i) {
+    for (std::size_t i = 0; i < Fixtures::Horizons.size(); ++i) {
         double cumulative = 0.0;
-        for (std::size_t second = 1; second <= Runtime::PredictionEvaluationHorizons[i]; ++second) {
+        for (std::size_t second = 1; second <= Fixtures::Horizons[i]; ++second) {
             cumulative += day[historicalLastSecond + second].MidDelta;
         }
 
         // A split direction vote zeroes the forecast; its size cannot be read back then.
         const double forecast = rows[0].back()->Forecast.CumulativeChanges[i];
         if (forecast != 0.0) {
-            EXPECT_NEAR(std::abs(forecast), std::abs(cumulative), 1e-6) << Runtime::PredictionEvaluationHorizons[i] << "s";
+            EXPECT_NEAR(std::abs(forecast), std::abs(cumulative), 1e-6) << Fixtures::Horizons[i] << "s";
             ++comparedHorizons;
         }
     }
@@ -831,7 +831,7 @@ TEST_F(PredictionExperimentTests, MissingSegmentsDoNotStopTheForecast) {
         std::filesystem::remove(std::format("storage/metadata/{}s/{}/1330-1400.meta", WINDOW, type));
     }
 
-    Runtime::PredictionExperiment experiment({WINDOW}, SEGMENT_COUNT);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, SEGMENT_COUNT));
     const auto rows = experiment.RunSnapshot(MakeSnapshot(Days[0].second, 5000, 5000));
 
     ASSERT_EQ(rows.size(), 1u);
@@ -843,7 +843,7 @@ TEST_F(PredictionExperimentTests, MissingSegmentsDoNotStopTheForecast) {
 }
 
 TEST_F(PredictionExperimentTests, WindowWithoutAnyIndexIsUnavailable) {
-    Runtime::PredictionExperiment experiment({WINDOW}, SEGMENT_COUNT);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, SEGMENT_COUNT));
 
     const Runtime::LiveInputWindow::Snapshot snapshot = MakeSnapshot(Days[0].second, 5000, 5000);
     const auto rows = experiment.RunSnapshot(snapshot);
@@ -859,7 +859,7 @@ TEST_F(PredictionExperimentTests, WindowWithoutAnyIndexIsUnavailable) {
 TEST_F(PredictionExperimentTests, SkipsSnapshotsOutsideTheSession) {
     BuildIndexes(WINDOW);
 
-    Runtime::PredictionExperiment experiment({WINDOW}, SEGMENT_COUNT);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, SEGMENT_COUNT));
 
     // Pre-market: no historical session to compare against.
     Runtime::LiveInputWindow::Snapshot preMarket = MakeSnapshot(Days[0].second, 5000, 5000);
@@ -872,23 +872,21 @@ TEST_F(PredictionExperimentTests, SkipsSnapshotsOutsideTheSession) {
     EXPECT_TRUE(HasNoForecast(earlyRows[0]));
 }
 
-TEST_F(PredictionExperimentTests, RejectsAnUnconfiguredInputWindow) {
-    EXPECT_THROW(Runtime::PredictionExperiment({25}), std::invalid_argument);
-}
+
 
 TEST_F(PredictionExperimentTests, SkipsFuturesThatReachTheCloseAndAfterHoursSnapshots) {
-    Runtime::PredictionExperiment experiment({WINDOW}, 2);
-    auto snapshot = MakeSnapshot(Days[0].second, 5000, Runtime::SESSION_SECONDS - Runtime::PredictionEvaluationWindow);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 2));
+    auto snapshot = MakeSnapshot(Days[0].second, 5000, Runtime::SESSION_SECONDS - Fixtures::Horizons.back());
     EXPECT_TRUE(experiment.RunSnapshot(snapshot).empty());
     snapshot.LastTimestampMs = THURSDAY_OPEN_MS + Runtime::SESSION_SECONDS * 1000;
     EXPECT_TRUE(experiment.RunSnapshot(snapshot).empty());
 }
 
 TEST_F(PredictionExperimentTests, LastEligibleHistoricalWindowHasAFullFutureInsideTheSession) {
-    constexpr std::size_t window = Core::DEFAULT_INPUT_WINDOW_SECONDS;
-    constexpr std::size_t lastInputSecond = Runtime::SESSION_SECONDS - Runtime::PredictionEvaluationWindow - 1;
+    constexpr std::size_t window = Fixtures::Windows.front();
+    constexpr std::size_t lastInputSecond = Runtime::SESSION_SECONDS - Fixtures::Horizons.back() - 1;
     BuildIndexes(window);
-    Runtime::PredictionExperiment experiment({window}, 2);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({window}, 2));
     const auto snapshot = MakeSnapshot(Days[0].second, lastInputSecond, lastInputSecond);
     const auto rows = experiment.RunSnapshot(snapshot);
     ASSERT_EQ(rows.size(), 1u);
@@ -896,14 +894,12 @@ TEST_F(PredictionExperimentTests, LastEligibleHistoricalWindowHasAFullFutureInsi
     EXPECT_TRUE(FoundExactMatch(rows[0], Days[0].second, lastInputSecond));
     EXPECT_EQ(snapshot.Future.back().TimestampMs, THURSDAY_OPEN_MS + (Runtime::SESSION_SECONDS - 1) * 1000);
     for (const auto& report : rows[0]) {
-        EXPECT_EQ(report->ObservedSeconds, Runtime::PredictionEvaluationWindow);
+        EXPECT_EQ(report->ObservedSeconds, Fixtures::Horizons.back());
         for (const auto& horizon : report->Horizons) EXPECT_TRUE(horizon.ActualChange.has_value());
     }
 }
 
-TEST_F(PredictionExperimentTests, RejectsALimitOfNoSegments) {
-    EXPECT_THROW(Runtime::PredictionExperiment({WINDOW}, 0), std::invalid_argument);
-}
+
 
 // === SEGMENT LIMIT AND PRELOAD === //
 
@@ -919,7 +915,7 @@ TEST_F(PredictionExperimentTests, LimitedSegmentsAreTheOnesNearestTheTimeOfDay) 
 
     // Eight segments in the last half hour are 12:00 to the close, which includes segment 10.
     {
-        Runtime::PredictionExperiment experiment({WINDOW}, 8);
+        Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 8));
         const auto rows = experiment.RunSnapshot(MakeSnapshot(day, historicalLastSecond, lastHalfHour));
         ASSERT_TRUE(HasEveryForecast(rows[0]));
         EXPECT_TRUE(FoundExactMatch(rows[0], day, historicalLastSecond));
@@ -927,7 +923,7 @@ TEST_F(PredictionExperimentTests, LimitedSegmentsAreTheOnesNearestTheTimeOfDay) 
 
     // Eight segments after the open are 09:30 to 13:30, which does not.
     {
-        Runtime::PredictionExperiment experiment({WINDOW}, 8);
+        Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 8));
         const auto rows = experiment.RunSnapshot(MakeSnapshot(day, historicalLastSecond, afterTheOpen));
         ASSERT_TRUE(HasEveryForecast(rows[0]));
         EXPECT_FALSE(FoundExactMatch(rows[0], day, historicalLastSecond));
@@ -935,7 +931,7 @@ TEST_F(PredictionExperimentTests, LimitedSegmentsAreTheOnesNearestTheTimeOfDay) 
 
     // A tighter limit late in the day still reaches one segment back.
     {
-        Runtime::PredictionExperiment experiment({WINDOW}, 4);
+        Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 4));
         const auto rows = experiment.RunSnapshot(MakeSnapshot(day, historicalLastSecond, 11 * SECONDS_PER_SEGMENT + 100));
         ASSERT_TRUE(HasEveryForecast(rows[0]));
         EXPECT_TRUE(FoundExactMatch(rows[0], day, historicalLastSecond));
@@ -948,7 +944,7 @@ TEST_F(PredictionExperimentTests, LoadedSegmentsMoveWithTheSession) {
     const std::vector<Core::MLRecord>& day = Days[1].second;
     const std::size_t historicalLastSecond = 10 * SECONDS_PER_SEGMENT + 700;
 
-    Runtime::PredictionExperiment experiment({WINDOW}, 2);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 2));
 
     // Early on, segment 10 is far outside the two loaded segments.
     auto rows = experiment.RunSnapshot(MakeSnapshot(day, historicalLastSecond, 300));
@@ -966,7 +962,7 @@ TEST_F(PredictionExperimentTests, PreloadReadsTheIndexesBeforeTheFirstSnapshot) 
 
     const Runtime::LiveInputWindow::Snapshot snapshot = MakeSnapshot(Days[0].second, 5000, 5000);
 
-    Runtime::PredictionExperiment preloaded({WINDOW}, 3);
+    Runtime::PredictionExperiment preloaded(Fixtures::Settings({WINDOW}, 3));
     preloaded.Preload(snapshot.LastTimestampMs);
 
     // With the index files gone, only an experiment that already holds them can forecast.
@@ -977,14 +973,14 @@ TEST_F(PredictionExperimentTests, PreloadReadsTheIndexesBeforeTheFirstSnapshot) 
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_TRUE(HasEveryForecast(rows[0]));
 
-    Runtime::PredictionExperiment notPreloaded({WINDOW}, 3);
+    Runtime::PredictionExperiment notPreloaded(Fixtures::Settings({WINDOW}, 3));
     EXPECT_TRUE(HasNoForecast(notPreloaded.RunSnapshot(snapshot)[0]));
 }
 
 TEST_F(PredictionExperimentTests, PreloadBeforeTheOpenReadsTheOpeningSegments) {
     BuildIndexes(WINDOW);
 
-    Runtime::PredictionExperiment experiment({WINDOW}, 2);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 2));
     experiment.Preload(THURSDAY_OPEN_MS - 60LL * 60 * 1000);
 
     std::filesystem::remove_all("storage/indexes");
@@ -997,12 +993,12 @@ TEST_F(PredictionExperimentTests, PreloadBeforeTheOpenReadsTheOpeningSegments) {
 }
 
 TEST_F(PredictionExperimentTests, LoadedIndexesAndForecastsAreReusedAcrossTradingDays) {
-    constexpr std::size_t window = Core::DEFAULT_INPUT_WINDOW_SECONDS;
+    constexpr std::size_t window = Fixtures::Windows.front();
     constexpr std::size_t lastSecond = 5000;
     BuildIndexes(window);
 
     auto snapshot = MakeSnapshot(Days[0].second, lastSecond, lastSecond);
-    Runtime::PredictionExperiment experiment({window}, 3);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({window}, 3));
     experiment.Preload(snapshot.LastTimestampMs);
 
     // A later trading day must use the same loaded indexes, even when the files are gone.
@@ -1020,22 +1016,22 @@ TEST_F(PredictionExperimentTests, LoadedIndexesAndForecastsAreReusedAcrossTradin
     const auto monday = experiment.RunSnapshot(snapshot);
     ASSERT_EQ(monday.size(), 1u);
     ASSERT_TRUE(HasEveryForecast(monday[0]));
-    for (std::size_t i = 0; i < Runtime::PREDICTION_MATCH_COUNTS.size(); ++i) {
+    for (std::size_t i = 0; i < Fixtures::Caps.size(); ++i) {
         EXPECT_EQ(monday[0][i]->Forecast.AsOfTimestampMs, snapshot.LastTimestampMs);
         EXPECT_EQ(monday[0][i]->Forecast.CumulativeChanges, thursday[0][i]->Forecast.CumulativeChanges);
     }
 }
 
 TEST_F(PredictionExperimentTests, ActiveWindowModeReturnsEvaluatedForecastsWithoutMoreQuotes) {
-    constexpr std::size_t windowSeconds = Core::LIVE_INPUT_WINDOW_SECONDS;
+    constexpr std::size_t windowSeconds = Fixtures::Windows.front();
     constexpr std::size_t lastInputSecond = 5000;
-    const auto activeWindows = Core::ActiveInputWindows();
+    const auto activeWindows = std::vector<std::size_t>{WINDOW};
     for (const auto seconds : activeWindows) BuildIndexes(seconds);
 
-    Runtime::LiveInputWindow window;
+    Runtime::LiveInputWindow window(Fixtures::Windows.front(), Fixtures::Horizons.back());
     const auto& day = Days[0].second;
     for (std::size_t second = lastInputSecond + 1 - windowSeconds;
-         second <= lastInputSecond + Runtime::PredictionEvaluationWindow; ++second) {
+         second <= lastInputSecond + Fixtures::Horizons.back(); ++second) {
         window.Push(Runtime::LiveRecord{
             .Record = day[second],
             .TimestampMs = THURSDAY_OPEN_MS + static_cast<std::int64_t>(second) * 1000
@@ -1044,14 +1040,14 @@ TEST_F(PredictionExperimentTests, ActiveWindowModeReturnsEvaluatedForecastsWitho
     const auto snapshot = window.TakeSnapshotIfUpdated();
     ASSERT_TRUE(snapshot.has_value());
     EXPECT_EQ(snapshot->LastTimestampMs, THURSDAY_OPEN_MS + lastInputSecond * 1000);
-    Runtime::PredictionExperiment experiment;
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({WINDOW}, 1));
     const auto rows = experiment.RunSnapshot(*snapshot);
     ASSERT_EQ(rows.size(), activeWindows.size());
     for (const auto& row : rows) {
         ASSERT_TRUE(HasEveryForecast(row));
         for (const auto& result : row) {
             EXPECT_EQ(result->Forecast.AsOfTimestampMs, snapshot->LastTimestampMs);
-            EXPECT_EQ(result->ObservedSeconds, Runtime::PredictionEvaluationWindow);
+            EXPECT_EQ(result->ObservedSeconds, Fixtures::Horizons.back());
             for (const auto& evaluation : result->Horizons) {
                 double actual = 0.0;
                 for (std::size_t i = 0; i < evaluation.HorizonSeconds; ++i) {
@@ -1065,19 +1061,19 @@ TEST_F(PredictionExperimentTests, ActiveWindowModeReturnsEvaluatedForecastsWitho
 }
 
 TEST_F(PredictionExperimentTests, ChangingHeldOutFutureNeverChangesAnyConfiguredInputQuery) {
-    for (const auto seconds : Core::INPUT_WINDOW_CONFIGURATIONS) BuildIndexes(seconds);
-    Runtime::PredictionExperiment experiment(Core::SelectInputWindows(true, WINDOW), SEGMENT_COUNT);
+    for (const auto seconds : Fixtures::Windows) BuildIndexes(seconds);
+    Runtime::PredictionExperiment experiment(Fixtures::Settings({Fixtures::Windows.begin(), Fixtures::Windows.end()}, SEGMENT_COUNT));
     auto snapshot = MakeSnapshot(Days[0].second, 5000, 5000);
     const auto first = experiment.RunSnapshot(snapshot);
     for (auto& record : snapshot.Future) record.Record.MidDelta = 1000.0f;
     const auto second = experiment.RunSnapshot(snapshot);
 
-    ASSERT_EQ(first.size(), Core::INPUT_WINDOW_CONFIGURATIONS.size());
+    ASSERT_EQ(first.size(), Fixtures::Windows.size());
     ASSERT_EQ(second.size(), first.size());
     for (std::size_t window = 0; window < first.size(); ++window) {
         ASSERT_TRUE(HasEveryForecast(first[window]));
         ASSERT_TRUE(HasEveryForecast(second[window]));
-        for (std::size_t i = 0; i < Runtime::PREDICTION_MATCH_COUNTS.size(); ++i) {
+        for (std::size_t i = 0; i < Fixtures::Caps.size(); ++i) {
             EXPECT_EQ(first[window][i]->Forecast.CumulativeChanges, second[window][i]->Forecast.CumulativeChanges);
             EXPECT_EQ(second[window][i]->Forecast.AsOfTimestampMs, snapshot.LastTimestampMs);
             for (const auto& evaluation : second[window][i]->Horizons) {
@@ -1093,11 +1089,11 @@ TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
     const std::string cutoff = Days[1].first;
     std::string identity;
     {
-        Core::TrainingCorpus training(cutoff);
+        Core::TrainingCorpus training("2017-02-17", cutoff);
         ASSERT_EQ(training.Days.size(), 1u);
         identity = training.Identity;
-        training.BuildSegment(300, 0);
-        Core::HalfHourMultiIndex index(0, 300, &training);
+        training.BuildSegment(Fixtures::Shape(300), 0);
+        Core::HalfHourMultiIndex index(0, Fixtures::Shape(300), &training);
         const auto& records = Days.front().second;
         const auto results = index.Query(std::span(records).subspan(17, 300), 1);
         ASSERT_EQ(results.MagnitudeResults.size(), 1u);
@@ -1113,9 +1109,9 @@ TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
     // Altering an evaluation file cannot change any derived training artifact.
     std::ofstream("storage/records/" + cutoff + ".rec", std::ios::trunc) << "unreadable evaluation data";
     {
-        Core::TrainingCorpus training(cutoff);
+        Core::TrainingCorpus training("2017-02-17", cutoff);
         EXPECT_EQ(training.Identity, identity);
-        EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(0, 300, &training));
+        EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(0, Fixtures::Shape(300), &training));
         // A syntactically valid normalization sidecar from another build must fail closed.
         for (const auto& file : std::filesystem::recursive_directory_iterator("storage/metadata")) {
             if (!file.path().string().ends_with(".normalization.json"))
@@ -1124,19 +1120,27 @@ TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
             json.Set("mid_delta_mean", 1.0);
             std::ofstream(file.path()) << json.ToString();
         }
-        EXPECT_THROW(Core::HalfHourMultiIndex(0, 300, &training), std::runtime_error);
+        EXPECT_THROW(Core::HalfHourMultiIndex(0, Fixtures::Shape(300), &training), std::runtime_error);
     }
-    auto settings = Core::ExperimentSettings{};
-    settings.Cutoff = cutoff;
-    settings.Dates = {Days.front().first};
-    EXPECT_THROW(settings.Validate(true), std::invalid_argument);
+
 }
 
 TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEvents) {
     const auto date = Days[1].first;
-    Core::TrainingCorpus training(date);
-    training.BuildSegment(60, 0);
-    training.BuildSegment(120, 0);
+    Core::TrainingCorpus training("2017-02-17", date);
+    auto settings = Fixtures::Settings({60,60}, 1);
+    auto& variant = settings.Indexes[1];
+    variant.Name = "uniform 2s";
+    variant.Shape.BucketSeconds = 2;
+    variant.Shape.HalfLifeSeconds = 0;
+    variant.Shape.AverageWeight = 1;
+    variant.Shape.FutureSeconds = 9;
+    variant.Horizons = {3,9};
+    variant.MatchCaps = {1,7};
+    variant.Segments = 2;
+    for (const auto& index : settings.Active())
+        for (std::size_t segment = 0; segment < index.Segments; ++segment)
+            training.BuildSegment(index.Shape, segment);
     const auto open = Core::SessionOpen(date).GetTimestampMilliseconds();
     constexpr int seconds = 245;
     std::vector<Core::MLRecord> records(seconds + 2);
@@ -1144,7 +1148,7 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
         records[i].MidDelta = ((i % 7) - 3) / 64.0f;
 
     auto run = [&](bool replay) {
-        Runtime::PredictionExperiment experiment({60, 120}, 1, &training);
+        Runtime::PredictionExperiment experiment(settings, &training);
         std::ostringstream log;
         experiment.SetOutput(log, replay ? "offline" : "live", date);
         if (replay) {
@@ -1158,7 +1162,7 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
             });
         } else {
             Runtime::OneSecondAggregator aggregator([&](const Runtime::LiveRecord& r) { experiment.Observe(r); },
-                                                    [&] { experiment.ResetSession(); });
+                                                    [&] { experiment.ResetSession(); }, 5);
             double mid = 100.0;
             for (int i = 0; i <= seconds + 1; ++i) {
                 mid += records[i].MidDelta;
@@ -1182,14 +1186,26 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
     ASSERT_FALSE(live.empty());
     EXPECT_EQ(live, run(true));
     EXPECT_EQ(live, run(true));
-    bool scored = false, earlierControl = false, unfinished = false;
+    bool scored = false, earlierControl = false, unfinished = false, scoredVariant = false;
     for (const auto& event : live) {
+        if (event["event"] == "configuration") continue;
         auto anchor = event["anchor_ms"].get<std::int64_t>();
         EXPECT_EQ((anchor - open) % 5000, 0);
         if (event["event"] == "forecast" && anchor == open + 60000 && event["input_seconds"] == 60)
             earlierControl = true;
         if (event["event"] != "evaluation")
             continue;
+        if (event["index"] == variant.Name) {
+            EXPECT_EQ(event["horizons"], variant.Horizons);
+            EXPECT_EQ(event["segments"], 2);
+            if (anchor == open + 60000) {
+                double expected = 0;
+                for (int i = 61; i <= 69; ++i) expected += records[i].MidDelta;
+                EXPECT_EQ(event["outcomes"].back()["actual"], expected);
+                scoredVariant = true;
+            }
+            continue;
+        }
         if (anchor == open + 60000) {
             scored = true;
             double expected = 0;
@@ -1201,6 +1217,7 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
             unfinished = true;
     }
     EXPECT_TRUE(scored);
+    EXPECT_TRUE(scoredVariant);
     EXPECT_TRUE(earlierControl);
     EXPECT_TRUE(unfinished);
 }

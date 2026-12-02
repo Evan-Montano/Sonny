@@ -1,9 +1,9 @@
 #include "training.hpp"
-#include "setup.hpp"
+
 #include "halfhourmultiindex.hpp"
 #include "transformer.hpp"
 #include "sessionmultiindex.hpp"
-#include "runtime/forecast.hpp"
+
 #include <ranges>
 #include "common/storage.hpp"
 #include "common/logger.hpp"
@@ -12,71 +12,11 @@
 #include <cmath>
 #include <format>
 #include <openssl/sha.h>
+#include <openssl/evp.h>
 #include <set>
 #include <sys/file.h>
 
 namespace Core {
-    Common::DateTime SessionOpen(const std::string& date) {
-        if (date.size() != 10)
-            throw std::invalid_argument("Expected date YYYY-MM-DD");
-        Common::DateTime open(std::stoi(date.substr(0, 4)), std::stoi(date.substr(5, 2)),
-                              std::stoi(date.substr(8, 2)), 9, 30, 0, Common::TimeZone::NewYork);
-        if (open.ToString_Date() != date)
-            throw std::invalid_argument("Invalid date: " + date);
-        return open;
-    }
-
-    ExperimentSettings ExperimentSettings::Read(bool loadingConcurrently) {
-        ExperimentSettings result;
-        std::ifstream file("experiment.json");
-        if (!file && std::filesystem::exists("experiment.json"))
-            throw std::runtime_error("Cannot open experiment.json");
-        if (file) {
-            const auto json = nlohmann::json::parse(file);
-            for (const auto& key : {"segments", "max_configurations"}) {
-                if (json.contains(key) && (!json[key].is_number_unsigned() || json[key] == 0))
-                    throw std::invalid_argument(std::string(key) + " must be a positive integer");
-            }
-            if (json.contains("input_seconds")) {
-                if (!json["input_seconds"].is_array())
-                    throw std::invalid_argument("input_seconds must be an array");
-                for (const auto& value : json["input_seconds"]) {
-                    if (!value.is_number_unsigned())
-                        throw std::invalid_argument("input_seconds entries must be integers");
-                }
-            }
-            result.Windows = json.value("input_seconds", result.Windows);
-            result.Segments = json.value("segments", result.Segments);
-            result.MaxConfigurations = json.value("max_configurations", result.MaxConfigurations);
-            result.Dates = json.value("dates", result.Dates);
-            result.Cutoff = json.value("training_before", result.Cutoff);
-        }
-        std::ranges::sort(result.Dates);
-        if (result.Cutoff.empty())
-            result.Cutoff = result.Dates.empty()
-                                ? Common::DateTime::GetCurrentDateTime(Common::TimeZone::NewYork).ToString_Date()
-                                : result.Dates.front();
-        result.Validate(false, loadingConcurrently);
-        return result;
-    }
-
-    void ExperimentSettings::Validate(bool offline, bool loadingConcurrently) const {
-        SessionOpen(Cutoff);
-        if (Windows.empty() || (loadingConcurrently && Windows.size() > MaxConfigurations) || Segments < 1 ||
-            Segments > 13 || std::set<std::size_t>(Windows.begin(), Windows.end()).size() != Windows.size())
-            throw std::invalid_argument(
-                "Select distinct input windows within max_configurations and 1–13 segments");
-        for (auto window : Windows)
-            ResolutionIndex(window);
-        if (offline && Dates.empty())
-            throw std::invalid_argument("Select replay dates in experiment.json");
-        std::set<std::string> uniqueDates;
-        for (const auto& date : Dates) {
-            if (!SessionOpen(date).IsWeekday() || date < Cutoff || !uniqueDates.insert(date).second)
-                throw std::invalid_argument("Invalid replay date, duplicate, or training overlap: " + date);
-        }
-    }
-
     std::string Sha256(std::span<const unsigned char> bytes) {
         unsigned char digest[SHA256_DIGEST_LENGTH];
         SHA256(bytes.data(), bytes.size(), digest);
@@ -86,10 +26,35 @@ namespace Core {
         return result;
     }
 
-    static std::map<std::string, std::vector<MLRecord>> ReadTrainingDays(const std::string& cutoff) {
+    // Stream from disk so verification never has to deserialize an entire FAISS index.
+    static std::string FileDigest(const std::filesystem::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Cannot open generated file " + path.string());
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("Cannot initialize SHA-256");
+        std::array<char, 65536> buffer;
+        while (file) {
+            file.read(buffer.data(), buffer.size());
+            if (EVP_DigestUpdate(context.get(), buffer.data(), file.gcount()) != 1)
+                throw std::runtime_error("Cannot hash " + path.string());
+        }
+        std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+        if (file.bad() || !file.eof() || EVP_DigestFinal_ex(context.get(), digest.data(), nullptr) != 1)
+            throw std::runtime_error("Cannot finish hashing " + path.string());
+        std::string result;
+        for (auto byte : digest)
+            result += std::format("{:02x}", byte);
+        return result;
+    }
+
+    static std::map<std::string, std::vector<MLRecord>> ReadTrainingDays(const std::string& firstDate,
+                                                                         const std::string& cutoff) {
         std::map<std::string, std::vector<MLRecord>> days;
         SessionOpen(cutoff);
-        const auto firstDate = Setup::BEGIN_DATE.ToString_Date();
+        Logger::Info(std::format("Loading training records from {} through dates before {}...", firstDate, cutoff), true);
+
         for (const auto& entry : std::filesystem::directory_iterator(Common::Storage::RECORDS_BASE_PATH)) {
             const auto date = entry.path().stem().string();
             if (entry.path().extension() != ".rec" || date < firstDate || date >= cutoff)
@@ -100,53 +65,60 @@ namespace Core {
                 !std::ranges::all_of(records, [](MLRecord r) { return std::isfinite(r.MidDelta); }))
                 throw std::runtime_error("Invalid training session: " + date);
             days.emplace(date, std::move(records));
+            if (days.size() % 100 == 0)
+                Logger::Info(std::format("Loaded and validated {} training sessions...", days.size()), true);
         }
         if (days.empty())
             throw std::runtime_error("No training sessions preceding " + cutoff);
+        Logger::Info(std::format("Loaded and validated {} training sessions.", days.size()), true);
         return days;
     }
 
     static std::string TrainingIdentity(const std::string& cutoff,
                                         const std::map<std::string, std::vector<MLRecord>>& days) {
+        Logger::Info(std::format("Hashing {} training sessions to identify the dataset...", days.size()), true);
+        std::size_t completed = 0;
         std::string manifest;
         for (const auto& [date, records] : days) {
             manifest += date + Sha256({reinterpret_cast<const unsigned char*>(records.data()),
                                        records.size() * sizeof(MLRecord)});
+            if (++completed % 100 == 0)
+                Logger::Info(std::format("Hashed {} / {} training sessions...", completed, days.size()), true);
         }
-        return std::format("v4-future{}-", Runtime::FORECAST_HORIZON_SECONDS) + cutoff + "-" +
+        Logger::Info("Training dataset identification complete.", true);
+        return std::string("v5-") + cutoff + "-" +
                Sha256({reinterpret_cast<const unsigned char*>(manifest.data()), manifest.size()});
     }
 
-    TrainingCorpus::TrainingCorpus(const std::string& cutoff)
-        : Cutoff(cutoff), Days(ReadTrainingDays(cutoff)), Identity(TrainingIdentity(cutoff, Days)) {}
+    TrainingCorpus::TrainingCorpus(const std::string& firstDate, const std::string& cutoff)
+        : Cutoff(cutoff), Days(ReadTrainingDays(firstDate, cutoff)), Identity(TrainingIdentity(cutoff, Days)) {}
 
     std::unique_ptr<std::FILE, decltype(&std::fclose)> TrainingCorpus::LockIndexes(bool writing) const {
-        const auto directory = Common::Storage::INDEXES_BASE_PATH / Identity;
+        const auto directory = std::filesystem::path("storage");
         if (writing)
             std::filesystem::create_directories(directory);
         const auto path = directory / ".index.lock";
         std::unique_ptr<std::FILE, decltype(&std::fclose)> lock(std::fopen(path.c_str(), writing ? "a" : "r"),
                                                                 &std::fclose);
         if (!lock)
-            throw std::runtime_error("Cannot open training index lock. Check index generation and permissions: " +
+            throw std::runtime_error("Cannot open index lock. Run Update Indexes and check permissions: " +
                                      path.string());
         if (flock(fileno(lock.get()), (writing ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0)
             throw std::runtime_error("Another operation is accessing the index collection: " + Identity);
         return lock;
     }
 
-    void TrainingCorpus::BuildSegment(std::size_t window, std::size_t segment,
+    void TrainingCorpus::BuildSegment(IndexShape shape, std::size_t segment,
                                       const std::function<void(const std::string&, bool)>& progress) const {
-        if (segment >= SessionMultiIndex::SEGMENT_COUNT)
+        if (segment >= shape.SegmentCount())
             throw std::out_of_range("Invalid training segment");
-        const auto width = BucketDuration(window);
+        const auto width = shape.BucketSeconds;
         const auto offset = segment * Runtime::SECONDS_PER_SEGMENT;
-        const auto lastExclusive = Runtime::SESSION_SECONDS - Runtime::FORECAST_HORIZON_SECONDS;
-        const auto count = std::min(lastExclusive - offset, Runtime::SECONDS_PER_SEGMENT + window - 1);
-        const auto lock = LockIndexes(true);
-        HalfHourMultiIndex::DeleteFiles(offset, window, this);
+        const auto lastExclusive = Runtime::SESSION_SECONDS - shape.FutureSeconds;
+        const auto count = std::min(lastExclusive - offset, Runtime::SECONDS_PER_SEGMENT + shape.WindowSeconds - 1);
+
         {
-            HalfHourMultiIndex index(offset, window, this);
+            HalfHourMultiIndex index(offset, shape, this);
             NormalizationAccumulator accumulator;
             for (const auto& [date, day] : Days) {
                 const auto records = std::span(day).subspan(offset, count);
@@ -163,22 +135,89 @@ namespace Core {
                     progress(date, true);
             }
         }
-        if (!HalfHourMultiIndex::FilesExist(offset, window, this))
+        if (!HalfHourMultiIndex::FilesExist(offset, shape, this))
             throw std::runtime_error("Failed to persist complete segment");
+    }
+
+    void TrainingCorpus::Rebuild(
+        const ExperimentSettings& settings,
+        const std::function<void(const IndexDefinition&, std::size_t, const std::string&, bool)>& progress) const {
+        using namespace Common::Storage;
+        const auto manifest = INDEXES_BASE_PATH / "complete.json";
+        for (const auto& path :
+             {std::filesystem::path("storage"), INDEXES_BASE_PATH.parent_path(), METADATA_BASE_PATH.parent_path()})
+            if (std::filesystem::is_symlink(path))
+                throw std::runtime_error("Refusing to rebuild through symlink " + path.string());
+        const auto lock = LockIndexes(true);
+        std::filesystem::remove(manifest);
+        std::filesystem::remove_all(INDEXES_BASE_PATH);
+        std::filesystem::remove_all(METADATA_BASE_PATH);
+        nlohmann::json files = nlohmann::json::object();
+        std::set<std::string> shapes;
+        for (const auto& index : settings.Active()) {
+            if (!shapes.insert(index.Shape.Identity()).second)
+                continue;
+            for (std::size_t segment = 0; segment < index.Shape.SegmentCount(); ++segment) {
+                BuildSegment(index.Shape, segment, [&](const std::string& date, bool indexing) {
+                    if (progress)
+                        progress(index, segment, date, indexing);
+                });
+                for (const auto& path :
+                     HalfHourIndex::GeneratedFiles(segment * Runtime::SECONDS_PER_SEGMENT, index.Shape, *this))
+                    files[path.string()] = FileDigest(path);
+            }
+        }
+        nlohmann::json completed{
+            {"dataset", Identity}, {"shapes", shapes}, {"settings", settings.Snapshot}, {"files", std::move(files)}};
+        WriteFileAtomically(manifest, completed.dump());
+    }
+
+    void TrainingCorpus::Verify(const ExperimentSettings& settings) const {
+        try {
+            Logger::Info("Verifying generated index files against the completed build...", true);
+            std::ifstream input(Common::Storage::INDEXES_BASE_PATH / "complete.json");
+            if (!input)
+                throw std::runtime_error("missing completed build manifest");
+            const auto manifest = nlohmann::json::parse(input);
+            if (manifest.at("dataset") != Identity)
+                throw std::runtime_error("training corpus has changed");
+            const auto built = manifest.at("shapes").get<std::set<std::string>>();
+            std::set<IndexShape> verified;
+            for (const auto& index : settings.Active()) {
+                if (!verified.insert(index.Shape).second)
+                    continue;
+                if (!built.contains(index.Shape.Identity()))
+                    throw std::runtime_error(index.Name + " has no compatible build");
+                for (std::size_t segment = 0; segment < index.Shape.SegmentCount(); ++segment) {
+                    Logger::Info(std::format("Verifying {} segment {} / {}...", index.Name, segment + 1,
+                                             index.Shape.SegmentCount()), true);
+                    const auto offset = segment * SessionMultiIndex::SECONDS_PER_SEGMENT;
+                    for (const auto& path : HalfHourIndex::GeneratedFiles(offset, index.Shape, *this)) {
+                        if (manifest.at("files").at(path.string()) != FileDigest(path))
+                            throw std::runtime_error(std::format("{} segment {}: checksum mismatch for {}", index.Name,
+                                                                 segment, path.string()));
+                    }
+                }
+                Logger::Info(std::format("Verified all {} segments for {}.", index.Shape.SegmentCount(), index.Name), true);
+            }
+            Logger::Info("Index verification complete.", true);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::format("{}; run Setup > Update Indexes", error.what()));
+        }
     }
 
     void TrainingCorpus::CheckMemory(const ExperimentSettings& settings) const {
         std::uint64_t bytes = 0;
-        for (auto window : settings.Windows) {
-            const auto perSegment = Days.size() * Runtime::SECONDS_PER_SEGMENT *
-                                    (2 * InputVectorDimension(window) * sizeof(float) + 24);
-            Logger::Info(std::format("input_seconds={} estimated_bytes_per_segment={}", window, perSegment), true);
-            bytes += perSegment * settings.Segments;
+        std::map<IndexShape, std::set<std::size_t>> selections;
+        for (const auto& index : settings.Active())
+            selections[index.Shape].insert(index.Segments);
+        for (const auto& [shape, counts] : selections) {
+            // Identical selections share one session object. Differing selections can briefly
+            // hold both the old and new segment as the start of the window crosses a boundary.
+            const auto peak = std::min(shape.SegmentCount(), *counts.rbegin() + (counts.size() > 1 ? 1 : 0));
+            bytes += Days.size() * Runtime::SECONDS_PER_SEGMENT * (2 * shape.Dimension() * sizeof(float) + 24) * peak;
         }
-        Logger::Info(
-            std::format("Estimated combined index working set: {} bytes for {} configurations x {} segments", bytes,
-                        settings.Windows.size(), settings.Segments),
-            true);
+        Logger::Info(std::format("Estimated index working set: {} bytes", bytes), true);
         std::uint64_t available = std::numeric_limits<std::uint64_t>::max();
         std::ifstream memory("/proc/meminfo");
         std::string line;
@@ -191,9 +230,9 @@ namespace Core {
         if (limitFile >> limit && usageFile >> usage)
             available = std::min(available, limit - std::min(limit, usage));
         if (bytes > available) {
-            throw std::runtime_error(std::format(
-                "Indexes require up to {} bytes, available {}. Select fewer configurations or segments.", bytes,
-                available));
+            throw std::runtime_error(
+                std::format("Indexes require up to {} bytes, available {}. Select fewer configurations or segments.",
+                            bytes, available));
         }
     }
 }

@@ -86,6 +86,7 @@ target_link_libraries(sonny_common
 
 add_library(sonny_core STATIC
     src/core/training.cpp
+    src/core/indexsettings.cpp
     src/core/halfhourindex.cpp
     src/core/transformer.cpp
     src/core/halfhourmultiindex.cpp

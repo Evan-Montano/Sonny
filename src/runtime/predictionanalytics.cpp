@@ -14,27 +14,27 @@ namespace Runtime {
     namespace {
         constexpr std::int64_t MillisecondsPerSecond = 1000;
         // Moves smaller than this count as flat when comparing predicted and actual direction.
-        constexpr double DirectionEpsilon = 0.0005;
 
-        int Direction(double value) {
-            if (value > DirectionEpsilon) return 1;
-            if (value < -DirectionEpsilon) return -1;
+
+        int Direction(double value, double flatEpsilon) {
+            if (value > flatEpsilon) return 1;
+            if (value < -flatEpsilon) return -1;
             return 0;
         }
 
     }
 
-    const char* PredictionAnalytics::DirectionResult(double predicted, double actual) {
-        return Direction(predicted) == Direction(actual) ? "HIT" : "MISS";
+    const char* PredictionAnalytics::DirectionResult(double predicted, double actual, double flatEpsilon) {
+        return Direction(predicted, flatEpsilon) == Direction(actual, flatEpsilon) ? "HIT" : "MISS";
     }
 
     // ========== PREDICTION ANALYTICS ========== //
 
     PredictionEvaluationReport PredictionAnalytics::Evaluate(
         const PredictionForecast& forecast,
-        const std::span<const LiveRecord> future
+        const std::span<const LiveRecord> future, std::span<const std::size_t> horizons, double flatEpsilon
     ) {
-        if (future.size() != PredictionEvaluationWindow) {
+        if (horizons.empty() || std::ranges::min(horizons) == 0 || forecast.CumulativeChanges.size() != horizons.size() || future.size() != std::ranges::max(horizons)) {
             throw std::invalid_argument("Evaluation requires the full held-out future.");
         }
 
@@ -46,13 +46,14 @@ namespace Runtime {
         }
 
         PredictionEvaluationReport report{.Forecast = forecast};
+        report.Horizons.resize(horizons.size());
         report.ObservedSeconds = std::count_if(future.begin(), future.end(), [](const LiveRecord& record) {
             return record.Observed;
         });
 
-        for (std::size_t i = 0; i < PredictionEvaluationHorizons.size(); ++i) {
+        for (std::size_t i = 0; i < horizons.size(); ++i) {
             PredictionHorizonEvaluation& evaluation = report.Horizons[i];
-            evaluation.HorizonSeconds = PredictionEvaluationHorizons[i];
+            evaluation.HorizonSeconds = horizons[i];
             evaluation.PredictedChange = forecast.CumulativeChanges[i];
 
             double actualChange = 0.0;
@@ -65,7 +66,7 @@ namespace Runtime {
 
             if (evaluation.ObservedSeconds == evaluation.HorizonSeconds) {
                 // Avoid reporting tiny floating-point residue as a directional move.
-                if (std::abs(actualChange) < DirectionEpsilon) actualChange = 0.0;
+                if (std::abs(actualChange) < flatEpsilon) actualChange = 0.0;
                 evaluation.ActualChange = actualChange;
             }
         }
@@ -73,7 +74,7 @@ namespace Runtime {
         return report;
     }
 
-    std::string PredictionAnalytics::FormatReport(const PredictionEvaluationReport& report) {
+    std::string PredictionAnalytics::FormatReport(const PredictionEvaluationReport& report, double flatEpsilon) {
         const std::string timestamp = Common::DateTime::FromTimestampMilliseconds(report.Forecast.AsOfTimestampMs).ToString_Time();
 
         std::string message = std::format(
@@ -82,7 +83,7 @@ namespace Runtime {
             timestamp,
             report.Forecast.HistoricalMatches,
             report.ObservedSeconds,
-            PredictionEvaluationWindow,
+            std::ranges::max(report.Horizons, {}, &PredictionHorizonEvaluation::HorizonSeconds).HorizonSeconds,
             "Horizon",
             "Forecast",
             "Actual",
@@ -104,7 +105,7 @@ namespace Runtime {
                     std::format("${:+.6f}", error),
                     std::format("${:.6f}", std::abs(error)),
                     std::format("${:.6f}", std::abs(*horizon.ActualChange)),
-                    DirectionResult(horizon.PredictedChange, *horizon.ActualChange)
+                    DirectionResult(horizon.PredictedChange, *horizon.ActualChange, flatEpsilon)
                 );
             } else {
                 message += std::format(

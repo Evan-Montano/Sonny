@@ -18,41 +18,23 @@ namespace Core {
 
         void ApplyDirectionTemporalWeights(
             const std::span<float> vectors,
-            const std::size_t window
+            const IndexShape shape
         ) {
-            const auto vectorSize = InputVectorDimension(window);
-            if (vectorSize == 0 || vectors.size() % vectorSize != 0) {
-                throw std::invalid_argument("Direction vectors do not match their configured dimension.");
+            const auto vectorSize = shape.Dimension();
+            if (!vectorSize || vectors.size() % vectorSize)
+                throw std::invalid_argument("Invalid direction vector dimension");
+            if (shape.HalfLifeSeconds == 0) return;
+
+            std::vector<double> weights(vectorSize);
+            double total = 0;
+            for (std::size_t i = 0; i < vectorSize; ++i) {
+                const double age = (vectorSize - 1 - i) * shape.BucketSeconds;
+                total += weights[i] = std::exp2(-age / shape.HalfLifeSeconds);
             }
-
-            std::vector<float> positionScales(vectorSize, std::sqrt(AVERAGE_DIRECTION_WEIGHT));
-
-            if (vectorSize > 1) {
-                const double halfLifeSeconds = DirectionHalfLife(window);
-                constexpr double averageWeight = AVERAGE_DIRECTION_WEIGHT;
-
-                const double newestPosition = static_cast<double>(vectorSize - 1);
-                const double decayPerPosition = std::exp2(-static_cast<double>(BucketDuration(window)) / halfLifeSeconds);
-
-                // Sum of the exponential weights, from oldest to newest.
-                const double rawWeightSum =
-                    (1.0 - std::pow(decayPerPosition, static_cast<double>(vectorSize))) /
-                    (1.0 - decayPerPosition);
-
-                // Preserve the current average weight while changing its distribution.
-                const double weightScale =
-                    averageWeight * static_cast<double>(vectorSize) / rawWeightSum;
-
-                for (std::size_t position = 0; position < vectorSize; ++position) {
-                    const double ageSeconds =
-                        (newestPosition - static_cast<double>(position)) * BucketDuration(window);
-
-                    const double weight =
-                        weightScale * std::exp2(-ageSeconds / halfLifeSeconds);
-
-                    positionScales[position] = static_cast<float>(std::sqrt(weight));
-                }
-            }
+            std::vector<float> positionScales;
+            positionScales.reserve(vectorSize);
+            for (double weight : weights)
+                positionScales.push_back(std::sqrt(weight / total * vectorSize * shape.AverageWeight));
 
             for (std::size_t position = 0; position < vectors.size(); ++position) {
                 vectors[position] *= positionScales[position % vectorSize];
@@ -67,8 +49,8 @@ namespace Core {
 
     HalfHourMultiIndex::HalfHourIndex_Magnitude::HalfHourIndex_Magnitude(
         const std::size_t &numOfSeconds,
-        std::size_t inputWindowSeconds, const TrainingCorpus* training
-    ) : HalfHourIndex(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_MAGNITUDE, training) {
+        IndexShape shape, const TrainingCorpus* training
+    ) : HalfHourIndex(numOfSeconds, shape, HalfHourIndex::INX_TYPE_MAGNITUDE, training) {
     }
 
     bool HalfHourMultiIndex::HalfHourIndex_Magnitude::HasNormalizationParameters() {
@@ -92,7 +74,7 @@ namespace Core {
 
         // IMPORTANT: Before we can add the vector(s) to this index, the data has to be
         // the absolute magnitude AND normalized.
-        const auto width = BucketDuration(_inputWindowSeconds);
+        const auto width = Shape.BucketSeconds;
         auto normalizedSegment = BucketDisplacements(segment, width);
 
         for (Core::MLRecord &rec : normalizedSegment) {
@@ -102,7 +84,7 @@ namespace Core {
         NormalizeRecordsVector(normalizedSegment, this->_normalizationParameters);
 
         // Num vectors should typically resolve to 1800, except for the final half-hour.
-        const std::size_t numVectors = segment.size() - _inputWindowSeconds + 1;
+        const std::size_t numVectors = segment.size() - Shape.WindowSeconds + 1;
 
         // Each vector we're passing in contains _dimension * numVectors floats.
         // Basically it's a contiguous vector containing many vectors of _dimension size.
@@ -113,7 +95,7 @@ namespace Core {
         const std::array<char, 8> tradingDay = ToShortLocationArray(recFilePath);
 
         for (std::size_t offset = 0; offset < numVectors; ++offset) {
-            for (std::size_t windowIndex = 0; windowIndex < this->_inputWindowSeconds; windowIndex += width) {
+            for (std::size_t windowIndex = 0; windowIndex < Shape.WindowSeconds; windowIndex += width) {
                 const MLRecord &record = normalizedSegment[offset + windowIndex];
 
                 // MAGNITUDE SPECIFIC CODE
@@ -154,8 +136,8 @@ namespace Core {
 
     HalfHourMultiIndex::HalfHourIndex_Direction::HalfHourIndex_Direction(
         const std::size_t &numOfSeconds,
-        std::size_t inputWindowSeconds, const TrainingCorpus* training
-    ) : HalfHourIndex(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_DIRECTION, training) {
+        IndexShape shape, const TrainingCorpus* training
+    ) : HalfHourIndex(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training) {
     }
 
     void HalfHourMultiIndex::HalfHourIndex_Direction::AddVectorsToIndex(
@@ -166,16 +148,16 @@ namespace Core {
         DetachLocations();
         const std::array<char, 8> tradingDay = ToShortLocationArray(recFilePath);
 
-        const std::size_t numVectors = segment.size() - _inputWindowSeconds + 1;
+        const std::size_t numVectors = segment.size() - Shape.WindowSeconds + 1;
 
         // Each vector contains _dimension floats.
         std::vector<float> vectors{};
         vectors.reserve(numVectors * static_cast<std::size_t>(this->_dimension));
 
-        const auto width = BucketDuration(_inputWindowSeconds);
+        const auto width = Shape.BucketSeconds;
         const auto buckets = BucketDisplacements(segment, width);
         for (std::size_t offset = 0; offset < numVectors; ++offset) {
-            for (std::size_t windowIndex = 0; windowIndex < this->_inputWindowSeconds; windowIndex += width) {
+            for (std::size_t windowIndex = 0; windowIndex < Shape.WindowSeconds; windowIndex += width) {
                 const MLRecord &record = buckets[offset + windowIndex];
 
                 // DIRECTION SPECIFIC
@@ -200,7 +182,7 @@ namespace Core {
             this->_windowLocations->push_back(location);
         }
 
-        ApplyDirectionTemporalWeights(vectors, _inputWindowSeconds);
+        ApplyDirectionTemporalWeights(vectors, Shape);
 
         // Add all generated vectors to FAISS in one operation.
         this->_index.add(
@@ -226,10 +208,10 @@ namespace Core {
 
     HalfHourMultiIndex::HalfHourMultiIndex(
         const std::size_t &numOfSeconds,
-        const std::size_t inputWindowSeconds, const TrainingCorpus* training)
-        : _index_magnitude(numOfSeconds, inputWindowSeconds, training),
-          _index_direction(numOfSeconds, inputWindowSeconds, training),
-          _inputWindowSeconds(inputWindowSeconds) {
+        const IndexShape shape, const TrainingCorpus* training)
+        : _index_magnitude(numOfSeconds, shape, training),
+          _index_direction(numOfSeconds, shape, training),
+          Shape(shape) {
     }
 
     void HalfHourMultiIndex::SetNormalizationParameters(const NormalizationParameters &parameters) {
@@ -246,7 +228,7 @@ namespace Core {
         const std::filesystem::path &recFilePath,
         const std::size_t recordOffset
     ) {
-        if (segment.size() >= this->_inputWindowSeconds) {
+        if (segment.size() >= Shape.WindowSeconds) {
             this->_index_magnitude.AddVectorsToIndex(segment, recFilePath, recordOffset);
             this->_index_direction.AddVectorsToIndex(segment, recFilePath, recordOffset);
         }
@@ -263,14 +245,14 @@ namespace Core {
 
 
 
-    bool HalfHourMultiIndex::FilesExist(const std::size_t numOfSeconds, const std::size_t inputWindowSeconds, const TrainingCorpus* training) {
-        return HalfHourIndex::FilesExist(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_MAGNITUDE, training) &&
-            HalfHourIndex::FilesExist(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_DIRECTION, training);
+    bool HalfHourMultiIndex::FilesExist(const std::size_t numOfSeconds, const IndexShape shape, const TrainingCorpus* training) {
+        return HalfHourIndex::FilesExist(numOfSeconds, shape, HalfHourIndex::INX_TYPE_MAGNITUDE, training) &&
+            HalfHourIndex::FilesExist(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training);
     }
 
-    void HalfHourMultiIndex::DeleteFiles(const std::size_t numOfSeconds, const std::size_t inputWindowSeconds, const TrainingCorpus* training) {
-        HalfHourIndex::DeleteFiles(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_MAGNITUDE, training);
-        HalfHourIndex::DeleteFiles(numOfSeconds, inputWindowSeconds, HalfHourIndex::INX_TYPE_DIRECTION, training);
+    void HalfHourMultiIndex::DeleteFiles(const std::size_t numOfSeconds, const IndexShape shape, const TrainingCorpus* training) {
+        HalfHourIndex::DeleteFiles(numOfSeconds, shape, HalfHourIndex::INX_TYPE_MAGNITUDE, training);
+        HalfHourIndex::DeleteFiles(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training);
     }
 
     HalfHourMultiIndex::MultiQueryResult HalfHourMultiIndex::Query(std::span<const MLRecord> query, std::size_t maxResults) const {
@@ -279,7 +261,7 @@ namespace Core {
 
         res.MagnitudeResults = this->_index_magnitude.Query(multiQuery.MagnitudeQuery, maxResults);
 
-        ApplyDirectionTemporalWeights(multiQuery.DirectionQuery, _inputWindowSeconds);
+        ApplyDirectionTemporalWeights(multiQuery.DirectionQuery, Shape);
         res.DirectionResults = this->_index_direction.Query(multiQuery.DirectionQuery, maxResults);
 
         return res;
@@ -290,8 +272,8 @@ namespace Core {
         std::vector<MLRecord> magnitudeQuery{};
         magnitudeQuery.reserve(records.size());
 
-        if (records.size() != _inputWindowSeconds) throw std::invalid_argument("Wrong query duration");
-        const auto width = BucketDuration(_inputWindowSeconds);
+        if (records.size() != Shape.WindowSeconds) throw std::invalid_argument("Wrong query duration");
+        const auto width = Shape.BucketSeconds;
         const auto buckets = BucketDisplacements(records, width);
         for (std::size_t i = 0; i < buckets.size(); i += width) {
             const auto rec = buckets[i];

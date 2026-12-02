@@ -52,16 +52,16 @@ namespace Core {
             return metadataPath.parent_path() / (metadataPath.stem().string() + ".direction.json");
         }
 
-        bool DirectionConfigurationMatches(const std::filesystem::path& metadataPath, const std::size_t window) {
+        bool DirectionConfigurationMatches(const std::filesystem::path& metadataPath, const IndexShape window) {
             try {
                 const auto json = Common::JsonUtility::FromFile(DirectionConfigurationPath(metadataPath));
                 return json.Get<int>("schema_version") == 2 &&
-                    json.Get<std::string>("transform") == "sign_sqrt_normalized_exponential" &&
-                    json.Get<std::size_t>("input_window_seconds") == window &&
-                    json.Get<double>("half_life_seconds") == DirectionHalfLife(window) &&
-                    json.Get<std::size_t>("bucket_seconds") == BucketDuration(window) &&
-                    json.Get<std::size_t>("dimension") == InputVectorDimension(window) &&
-                    json.Get<double>("average_weight") == AVERAGE_DIRECTION_WEIGHT;
+                    json.Get<std::string>("transform") == (window.HalfLifeSeconds ? "sign_sqrt_normalized_exponential" : "sign") &&
+                    json.Get<std::size_t>("input_window_seconds") == window.WindowSeconds &&
+                    json.Get<double>("half_life_seconds") == window.HalfLifeSeconds &&
+                    json.Get<std::size_t>("bucket_seconds") == window.BucketSeconds &&
+                    json.Get<std::size_t>("dimension") == window.Dimension() &&
+                    json.Get<double>("average_weight") == window.AverageWeight;
             }
             catch (const std::exception&) {
                 return false;
@@ -73,16 +73,15 @@ namespace Core {
          */
         std::filesystem::path SubIndexDirectory(
             const std::filesystem::path &basePath,
-            const std::size_t inputWindowSeconds,
+            const IndexShape shape,
             const std::optional<std::string_view> indexType, const TrainingCorpus* training
         ) {
             std::filesystem::path directory = basePath;
             if (training) {
                 directory /= training->Identity;
-                directory /= std::format("bucket{}-dim{}-hl{}-weight{}", BucketDuration(inputWindowSeconds),
-                    InputVectorDimension(inputWindowSeconds), DirectionHalfLife(inputWindowSeconds), AVERAGE_DIRECTION_WEIGHT);
+                directory /= shape.Identity();
             }
-            directory /= std::format("{}s", inputWindowSeconds);
+            directory /= std::format("{}s", shape.WindowSeconds);
 
             if (indexType.has_value()) {
                 directory /= *indexType;
@@ -95,10 +94,10 @@ namespace Core {
 
     std::filesystem::path HalfHourIndex::GetIndexPath(
         const std::size_t numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     ) {
-        return SubIndexDirectory(Common::Storage::INDEXES_BASE_PATH, inputWindowSeconds, indexType, training) /
+        return SubIndexDirectory(Common::Storage::INDEXES_BASE_PATH, shape, indexType, training) /
             std::format(
                 "{}.index",
                 GetHalfHourName(numOfSeconds)
@@ -107,10 +106,10 @@ namespace Core {
 
     std::filesystem::path HalfHourIndex::GetMetadataPath(
         const std::size_t numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     ) {
-        return SubIndexDirectory(Common::Storage::METADATA_BASE_PATH, inputWindowSeconds, indexType, training) /
+        return SubIndexDirectory(Common::Storage::METADATA_BASE_PATH, shape, indexType, training) /
             std::format(
                 "{}.meta",
                 GetHalfHourName(numOfSeconds)
@@ -119,40 +118,52 @@ namespace Core {
 
     std::filesystem::path HalfHourIndex::GetNormalizationPath(
         const std::size_t numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     ) {
-        const std::filesystem::path metadataPath = GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training);
+        const std::filesystem::path metadataPath = GetMetadataPath(numOfSeconds, shape, indexType, training);
         return metadataPath.parent_path() / (metadataPath.stem().string() + ".normalization.json");
+    }
+
+    std::vector<std::filesystem::path> HalfHourIndex::GeneratedFiles(std::size_t offset, IndexShape shape, const TrainingCorpus& training) {
+        std::vector<std::filesystem::path> files;
+        for (auto type : {INX_TYPE_MAGNITUDE, INX_TYPE_DIRECTION}) {
+            const auto metadata = GetMetadataPath(offset, shape, type, &training);
+            files.push_back(GetIndexPath(offset, shape, type, &training));
+            files.push_back(metadata);
+            files.emplace_back(metadata.string() + ".sha256");
+            files.push_back(type == INX_TYPE_MAGNITUDE ? GetNormalizationPath(offset, shape, type, &training) : DirectionConfigurationPath(metadata));
+        }
+        return files;
     }
 
     bool HalfHourIndex::FilesExist(
         const std::size_t numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     ) {
         const bool requiresNormalization = (indexType.has_value() && *indexType == INX_TYPE_DIRECTION) == false;
 
         if (training && !std::filesystem::is_regular_file(
-            GetMetadataPath(numOfSeconds,inputWindowSeconds,indexType,training).string() + ".sha256")) return false;
-        return Common::Storage::FileExists(GetIndexPath(numOfSeconds, inputWindowSeconds, indexType, training)) &&
-            Common::Storage::FileExists(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training)) &&
+            GetMetadataPath(numOfSeconds,shape,indexType,training).string() + ".sha256")) return false;
+        return Common::Storage::FileExists(GetIndexPath(numOfSeconds, shape, indexType, training)) &&
+            Common::Storage::FileExists(GetMetadataPath(numOfSeconds, shape, indexType, training)) &&
             (requiresNormalization
-                ? Common::Storage::FileExists(GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType, training))
-                : DirectionConfigurationMatches(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training), inputWindowSeconds));
+                ? Common::Storage::FileExists(GetNormalizationPath(numOfSeconds, shape, indexType, training))
+                : DirectionConfigurationMatches(GetMetadataPath(numOfSeconds, shape, indexType, training), shape));
     }
 
     void HalfHourIndex::DeleteFiles(
         const std::size_t numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     ) {
         for (const auto& path : {
-            std::filesystem::path(GetMetadataPath(numOfSeconds,inputWindowSeconds,indexType,training).string() + ".sha256"),
-            GetIndexPath(numOfSeconds, inputWindowSeconds, indexType, training),
-            GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training),
-            GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType, training),
-            DirectionConfigurationPath(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training))
+            std::filesystem::path(GetMetadataPath(numOfSeconds,shape,indexType,training).string() + ".sha256"),
+            GetIndexPath(numOfSeconds, shape, indexType, training),
+            GetMetadataPath(numOfSeconds, shape, indexType, training),
+            GetNormalizationPath(numOfSeconds, shape, indexType, training),
+            DirectionConfigurationPath(GetMetadataPath(numOfSeconds, shape, indexType, training))
         }) {
             std::error_code error;
             Common::Storage::DeleteFile(path, error);
@@ -188,58 +199,19 @@ namespace Core {
     }
 
     HalfHourIndex::HalfHourIndex(
-        const std::filesystem::path indexPath,
-        const std::filesystem::path metadataPath,
-        const std::size_t inputWindowSeconds,
-        std::optional<std::string_view> indexType, const TrainingCorpus* training
-    )
-        : _inputWindowSeconds(inputWindowSeconds),
-        _indexType(indexType),
-        VerifyPayload(training != nullptr),
-        _dimension(static_cast<int>(InputVectorDimension(inputWindowSeconds))),
-        _index(_dimension),
-        _indexPath(indexPath),
-        _metadataPath(metadataPath)
-    {
-        if (IsSupportedInputWindow(inputWindowSeconds) == false) {
-            throw std::invalid_argument(
-                std::format("Unsupported input window length: {}", inputWindowSeconds)
-            );
-        }
-
-        if (_indexPath.empty()) {
-            _indexPath = GetIndexPath(1, _inputWindowSeconds, indexType, training);
-        }
-
-        if (_metadataPath.empty()) {
-            _metadataPath = GetMetadataPath(1, _inputWindowSeconds, indexType, training);
-        }
-
-        _normalizationPath = _metadataPath.parent_path() / (_metadataPath.stem().string() + ".normalization.json");
-
-        Initialize();
-    }
-
-    HalfHourIndex::HalfHourIndex(
         const std::size_t& numOfSeconds,
-        const std::size_t inputWindowSeconds,
+        const IndexShape shape,
         std::optional<std::string_view> indexType, const TrainingCorpus* training
     )
-        : _inputWindowSeconds(inputWindowSeconds),
+        : Shape(shape),
         _indexType(indexType),
         VerifyPayload(training != nullptr),
-        _dimension(static_cast<int>(InputVectorDimension(inputWindowSeconds))),
+        _dimension(static_cast<int>(shape.Dimension())),
         _index(_dimension),
-        _indexPath(GetIndexPath(numOfSeconds, inputWindowSeconds, indexType, training)),
-        _metadataPath(GetMetadataPath(numOfSeconds, inputWindowSeconds, indexType, training)),
-        _normalizationPath(GetNormalizationPath(numOfSeconds, inputWindowSeconds, indexType, training))
+        _indexPath(GetIndexPath(numOfSeconds, shape, indexType, training)),
+        _metadataPath(GetMetadataPath(numOfSeconds, shape, indexType, training)),
+        _normalizationPath(GetNormalizationPath(numOfSeconds, shape, indexType, training))
     {
-        if (IsSupportedInputWindow(inputWindowSeconds) == false) {
-            throw std::invalid_argument(
-                std::format("Unsupported input window length: {}", inputWindowSeconds)
-            );
-        }
-
         Initialize();
     }
 
@@ -475,17 +447,17 @@ namespace Core {
             );
         }
 
-        const std::size_t inputWindowSeconds =
+        const auto storedWindow =
             json.Get<std::size_t>("input_window_seconds");
 
-        if (inputWindowSeconds != _inputWindowSeconds || json.Get<int>("dimension") != _dimension ||
-            json.Get<std::size_t>("bucket_seconds") != BucketDuration(_inputWindowSeconds)) {
+        if (storedWindow != Shape.WindowSeconds || json.Get<int>("dimension") != _dimension ||
+            json.Get<std::size_t>("bucket_seconds") != Shape.BucketSeconds) {
             throw std::runtime_error(
                 std::format(
                     "Normalization parameters use a {}-second input window; "
                     "the configured input window is {} seconds.",
-                    inputWindowSeconds,
-                    _inputWindowSeconds
+                    storedWindow,
+                    Shape.WindowSeconds
                 )
             );
         }
@@ -528,8 +500,8 @@ namespace Core {
         Common::JsonUtility json{};
 
         json.Set("schema_version", 4);
-        json.Set("input_window_seconds", _inputWindowSeconds);
-        json.Set("bucket_seconds", BucketDuration(_inputWindowSeconds));
+        json.Set("input_window_seconds", Shape.WindowSeconds);
+        json.Set("bucket_seconds", Shape.BucketSeconds);
         json.Set("dimension", _dimension);
 
         json.Set(
@@ -558,22 +530,21 @@ namespace Core {
     }
 
     void HalfHourIndex::LoadDirectionConfiguration() const {
-        if (DirectionConfigurationMatches(_metadataPath, _inputWindowSeconds) == false) {
+        if (DirectionConfigurationMatches(_metadataPath, Shape) == false) {
             throw std::runtime_error("Direction configuration is missing or incompatible. Rebuild the indexes.");
         }
-        Logger::Info(std::format("{}s direction index: exponential half-life {}s, average weight {}.",
-            _inputWindowSeconds, DirectionHalfLife(_inputWindowSeconds), AVERAGE_DIRECTION_WEIGHT), true);
+        Logger::Info(std::format("Direction transform verified for {}.", Shape.Identity()), true);
     }
 
     void HalfHourIndex::SaveDirectionConfigurationToDisk() const {
         Common::JsonUtility json{};
         json.Set("schema_version", 2);
-        json.Set("transform", "sign_sqrt_normalized_exponential");
-        json.Set("input_window_seconds", _inputWindowSeconds);
-        json.Set("bucket_seconds", BucketDuration(_inputWindowSeconds));
+        json.Set("transform", Shape.HalfLifeSeconds ? "sign_sqrt_normalized_exponential" : "sign");
+        json.Set("input_window_seconds", Shape.WindowSeconds);
+        json.Set("bucket_seconds", Shape.BucketSeconds);
         json.Set("dimension", _dimension);
-        json.Set("half_life_seconds", DirectionHalfLife(_inputWindowSeconds));
-        json.Set("average_weight", AVERAGE_DIRECTION_WEIGHT);
+        json.Set("half_life_seconds", Shape.HalfLifeSeconds);
+        json.Set("average_weight", Shape.AverageWeight);
         Common::Storage::WriteFileAtomically(DirectionConfigurationPath(_metadataPath), json.ToString());
     }
 
@@ -598,12 +569,12 @@ namespace Core {
             );
         }
 
-        if (records.size() != InputVectorDimension(_inputWindowSeconds)) {
+        if (records.size() != Shape.Dimension()) {
             throw std::invalid_argument(
                 std::format(
                     "Query contains {} records; expected {}.",
                     records.size(),
-                    _inputWindowSeconds
+                    Shape.WindowSeconds
                 )
             );
         }

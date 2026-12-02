@@ -42,13 +42,13 @@ namespace Core {
          * @brief Number of one-second records in each indexed window.
          * 
          */
-        std::size_t _inputWindowSeconds{DEFAULT_INPUT_WINDOW_SECONDS};
+        IndexShape Shape;
 
         /**
          * @brief Length of each FAISS vector (features per record × window length).
          * 
          */
-        int _dimension{static_cast<int>(InputVectorDimension(_inputWindowSeconds))};
+        int _dimension{static_cast<int>(Shape.Dimension())};
 
         /**
          * @brief Struct to represent the binary-encoded metadata.
@@ -157,7 +157,7 @@ namespace Core {
          */
         static std::filesystem::path GetIndexPath(
             std::size_t numOfSeconds,
-            std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
+            IndexShape shape,
             std::optional<std::string_view> indexType = std::nullopt,
             const TrainingCorpus* training = nullptr
         );
@@ -170,7 +170,7 @@ namespace Core {
          */
         static std::filesystem::path GetMetadataPath(
             std::size_t numOfSeconds,
-            std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
+            IndexShape shape,
             std::optional<std::string_view> indexType = std::nullopt,
             const TrainingCorpus* training = nullptr
         );
@@ -209,7 +209,7 @@ namespace Core {
          */
         static std::filesystem::path GetNormalizationPath(
             std::size_t numOfSeconds,
-            std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
+            IndexShape shape,
             std::optional<std::string_view> indexType = std::nullopt,
             const TrainingCorpus* training = nullptr
         );
@@ -235,20 +235,6 @@ namespace Core {
         // FRIENDS AND TEST OVERLOADS
         friend class ::HalfHourIndex_Test;
 
-        /**
-         * @brief Construct a new Half Hour Index object for the GTest suite.
-         * 
-         * @param indexPath 
-         * @param metadataPath 
-         */
-        HalfHourIndex(
-            const std::filesystem::path indexPath,
-            const std::filesystem::path metadataPath,
-            std::size_t inputWindowSeconds = DEFAULT_INPUT_WINDOW_SECONDS,
-            std::optional<std::string_view> indexType = std::nullopt,
-            const TrainingCorpus* training = nullptr
-        );
-
     public:
         // CONSTRUCTOR
 
@@ -256,12 +242,12 @@ namespace Core {
          * @brief Loads a half-hour index for a specific input-window configuration.
          * 
          * @param numOfSeconds Number of seconds since the start of the market day.
-         * @param inputWindowSeconds The index dimension size. This also represents the query vector size.
+         * @param shape The index dimension size. This also represents the query vector size.
          * @param indexType Type of index this is referring to. See HalfHourMultiIndex for more context.
          */
         HalfHourIndex(
             const std::size_t &numOfSeconds,
-            std::size_t inputWindowSeconds,
+            IndexShape shape,
             std::optional<std::string_view> indexType = std::nullopt,
             const TrainingCorpus* training = nullptr
         );
@@ -318,18 +304,21 @@ namespace Core {
             std::size_t maxResults
         ) const;
 
+        /** @brief Files sealed together for both features of a generated segment. */
+        static std::vector<std::filesystem::path> GeneratedFiles(std::size_t offset, IndexShape shape, const TrainingCorpus& training);
+
         /**
          * @brief Checks that the index, metadata, and normalization files for a segment all exist.
          * Constructing a HalfHourIndex without them creates a new, empty index, so read-only
          * callers (like the live runtime) should check first.
          *
          * @param numOfSeconds Any second inside the segment, measured from the market open.
-         * @param inputWindowSeconds Input window configuration the index was built for.
+         * @param shape Input window configuration the index was built for.
          * @return true if all three files are present.
          */
         static bool FilesExist(
             std::size_t numOfSeconds,
-            std::size_t inputWindowSeconds,
+            IndexShape shape,
             std::optional<std::string_view> indexType = std::nullopt,
             const TrainingCorpus* training = nullptr
         );
@@ -341,7 +330,7 @@ namespace Core {
          */
         static void DeleteFiles(
             std::size_t numOfSeconds,
-            std::size_t inputWindowSeconds,
+            IndexShape shape,
             std::optional<std::string_view> indexType,
             const TrainingCorpus* training = nullptr
         );
@@ -356,7 +345,7 @@ namespace Core {
         /**
         * @brief Normalizes a query of exactly this index's input-window length using its parameters.
         *
-        * Returns a flattened FAISS-compatible vector of InputVectorDimension(inputWindowSeconds) floats.
+        * Returns a flattened FAISS-compatible vector of shape.Dimension() floats.
         */
         std::vector<float> NormalizeQuery(std::span<const MLRecord> records) const;
 
