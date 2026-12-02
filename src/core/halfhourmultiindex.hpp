@@ -1,5 +1,5 @@
 // halfhourmultiindex.hpp
-// Holds the class definition for HalfHourMultiIndex and other definitions.
+// The magnitude and direction indexes of one half-hour, built and queried together.
 
 #pragma once
 
@@ -8,24 +8,32 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <span>
 #include <vector>
 
 namespace Core {
 
     /**
-     * @brief This is an orchestrating class for derived half hour indexes.
-     * Since multiple prediction models are being used, this class handles the
-     * implementation.
+     * @brief Factor applied to each bucket resolution's share of a magnitude distance, keyed by resolution seconds.
+     * See SessionMultiIndex::MagnitudeDistanceScale for why half-hour distances need rescaling.
+     */
+    using MagnitudeDistanceScales = std::map<std::size_t, double>;
+
+    /**
+     * @brief Pairs the magnitude and direction indexes of one half-hour for a single window shape.
+     *
+     * Both features are derived from the same bucket displacements (see windowfeatures.hpp):
+     * magnitude coordinates are |net displacement| z-scored per bucket resolution with this
+     * half-hour's statistics; direction coordinates are sign(net displacement) scaled by sqrt of the
+     * bucket's temporal weight. Historical windows and live queries pass through identical code.
      */
     class HalfHourMultiIndex {
     private:
         // SUB-INDEX CLASSES
 
         /**
-         * @brief Child class of HalfHourIndex. The information building this
-         * index is the ABSOLUTE MAGNITUDE of MidDelta changes in a one-second
-         * interval.
+         * @brief Stores normalized absolute bucket displacements: how far the price moved in each bucket.
          */
         class HalfHourIndex_Magnitude : public HalfHourIndex {
         public:
@@ -35,40 +43,39 @@ namespace Core {
 
             // METHODS
 
-            /**
-            * @brief Takes in a span of MLRecord structs and adds them to the faiss index and calls method(s) to track metadata.
-            * We are assuming that the caller has already identified which records belong in this
-            * particular time block and are passing them in accordingly.
-            * We are also placing them in as-is, so if the data must be normalized, that must occur before this call.
-            * @param normalizedMLSpan 
-            * @param recFilePath 
-            * @param recordOffset 
-            */
-            void AddVectorsToIndex(
-                const std::span<const Core::MLRecord> &segment,
-                const std::filesystem::path &recFilePath,
-                const std::size_t recordOffset
+            void AddWindows(
+                const HistoricalWindowDisplacements& windows,
+                const std::filesystem::path& recordFilePath,
+                std::size_t firstRecordIndex
             ) override;
 
             /**
-             * @brief Public accessor to check if normalization params are set.
-             * 
-             * @return true 
-             * @return false 
+             * @brief The normalized query vector for one window's bucket displacements.
              */
-            bool HasNormalizationParameters();
+            std::vector<float> QueryVector(std::span<const float> displacements) const;
+
+            /**
+             * @brief Converts each result's distance from this half-hour's units to the common scale.
+             *
+             * A single-resolution window needs one factor for the whole distance, applied to the FAISS
+             * distance exactly as before mixed-resolution support. A mixed window needs a different
+             * factor per resolution, so the distance is recomputed coordinate by coordinate from the
+             * stored vector.
+             */
+            void RescaleDistances(
+                std::vector<QueryResult>& results,
+                std::span<const float> queryVector,
+                const MagnitudeDistanceScales& scales
+            ) const;
 
             /**
              * @brief Public read access to the parameters this index's vectors were normalized with.
              */
-            const NormalizationParameters &GetNormalizationParameters() const;
-
+            const MagnitudeNormalization& GetNormalizationParameters() const;
         };
 
         /**
-         * @brief Child class of HalfHourIndex. The information building this
-         * index is the DIRECTION of MidDelta changes in a one-second
-         * interval.
+         * @brief Stores temporally weighted bucket directions: which way the price moved in each bucket.
          */
         class HalfHourIndex_Direction : public HalfHourIndex {
         public:
@@ -78,21 +85,24 @@ namespace Core {
 
             // METHODS
 
-            /**
-            * @brief Takes in a span of MLRecord structs and adds them to the faiss index and calls method(s) to track metadata.
-            * We are assuming that the caller has already identified which records belong in this
-            * particular time block and are passing them in accordingly.
-            * We are also placing them in as-is, so if the data must be normalized, that must occur before this call.
-            * @param normalizedMLSpan 
-            * @param recFilePath 
-            * @param recordOffset 
-            */
-            void AddVectorsToIndex(
-                const std::span<const Core::MLRecord> &normalizedMLSpan,
-                const std::filesystem::path &recFilePath,
-                const std::size_t recordOffset
+            void AddWindows(
+                const HistoricalWindowDisplacements& windows,
+                const std::filesystem::path& recordFilePath,
+                std::size_t firstRecordIndex
             ) override;
-            
+
+            /**
+             * @brief The weighted direction query vector for one window's bucket displacements.
+             */
+            std::vector<float> QueryVector(std::span<const float> displacements) const;
+
+        private:
+            // MEMBERS
+
+            /**
+             * @brief sqrt(temporal weight) of each coordinate, shared by stored and query vectors.
+             */
+            std::vector<float> _coordinateScales;
         };
 
         // MEMBERS
@@ -104,36 +114,13 @@ namespace Core {
 
         /**
          * @brief Sub-index containing data for only MidDelta direction.
-         * 
          */
         HalfHourIndex_Direction _index_direction;
 
         /**
-         * @brief Number of one-second records in each indexed window.
-         * 
+         * @brief Window layout and weighting both sub-indexes were built for.
          */
         IndexShape Shape;
-
-        /**
-         * @brief Holds the magnitude and direction query vectors for one input window.
-         */
-        struct MultiQuery {
-            // MEMBERS
-
-            std::vector<float> MagnitudeQuery;
-            std::vector<float> DirectionQuery;
-        };
-
-        // METHODS
-
-        /**
-         * @brief Takes in the raw unnormalized quote deltas, then splits the vector into
-         * two new vectors for magnitude and direction, then normalizes the magnitude.
-         * 
-         * @param records 
-         * @return MultiQuery 
-         */
-        MultiQuery CreateMultiQuery(std::span<const MLRecord> records) const;
 
     public:
         // CONSTRUCTORS
@@ -160,50 +147,46 @@ namespace Core {
         // METHODS
 
         /**
-        * @brief Sets the normalization parameters associated with this index.
-        *
-        * Used during historical index construction.
-        */
-        void SetNormalizationParameters(const NormalizationParameters &parameters);
+         * @brief Sets the magnitude normalization (one entry per window resolution). Used during index construction.
+         */
+        void SetNormalizationParameters(const MagnitudeNormalization& normalization);
 
         /**
          * @brief Returns the normalization parameters of the magnitude sub-index.
          *
-         * Each segment is normalized on its own, so its magnitude distances are in units of its own
-         * standard deviation. SessionMultiIndex uses these to put every segment on one scale.
+         * Each half-hour is normalized on its own, so its magnitude distances are in units of its own
+         * standard deviations. SessionMultiIndex uses these to put every half-hour on one scale.
          */
-        const NormalizationParameters &GetNormalizationParameters() const;
+        const MagnitudeNormalization& GetNormalizationParameters() const;
 
         /**
-         * @brief Takes in a span of MLRecord structs and adds them to the faiss index and calls method(s) to track metadata.
-         * We are assuming that the caller has already identified which records belong in this
-         * particular time block and are passing them in accordingly.
-         * @param normalizedMLSpan
-         * @param recFilePath 
-         * @param recordOffset 
+         * @brief Adds every window that starts in a span of one day's historical records to both sub-indexes.
+         *
+         * The span must hold the windows' records only (no future): window i covers records
+         * [i, i + WindowSeconds) and is stored as starting at session second recordOffset + i.
+         * Spans shorter than one window are skipped with a warning.
          */
         void AddVectorsToIndex(
-            const std::span<const Core::MLRecord> &segment,
+            std::span<const Core::MLRecord> records,
             const std::filesystem::path &recFilePath,
-            const std::size_t recordOffset
+            std::size_t recordOffset
         );
 
         /**
-         * @brief Takes in a raw, unnormalized query vector and returns a struct the specified number of
-         * approximate nearest neighbors for both sub-index types.
+         * @brief Finds the nearest historical windows to a raw (unnormalized) query window in both sub-indexes.
          *
          * Results are ordered by distance; ties go to the vector added first. Setup adds days newest
          * first, so tied matches (common in the direction index) prefer the most recent days.
          *
-         * The direction query uses the same temporal weights as the indexed vectors.
-         * 
-         * @param normalizedQuery 
-         * @param maxResults 
-         * @return MultiQueryResult
+         * @param query Exactly WindowSeconds one-second records, oldest first, ending at the anchor.
+         * @param maxResults Most results per sub-index.
+         * @param magnitudeScales Per-resolution factors converting magnitude distances to a common scale;
+         *        empty leaves them in this half-hour's own units.
          */
         MultiQueryResult Query(
             std::span<const MLRecord> query,
-            std::size_t maxResults
+            std::size_t maxResults,
+            const MagnitudeDistanceScales& magnitudeScales = {}
         ) const;
 
         /**

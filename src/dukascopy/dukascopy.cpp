@@ -1,8 +1,11 @@
 // dukascopy.cpp
-
-// Implementation of the Dukascopy namespace for exporting historical raw tick
-
-// data into a binary format used by Sonny's ML architecture.
+// Exports historical SPY ticks from Dukascopy into Sonny's daily files:
+//   storage/corpus/yyyy-mm-dd.corpus  Text one-second bid/ask OHLC candles for the regular session.
+//   storage/records/yyyy-mm-dd.rec    Binary Core::MLRecord values, one per session second.
+//
+// Each trading day is downloaded hour by hour, decoded, validated, aggregated into one candle
+// per second, staged to temporary files, checked again, and then installed through a
+// recoverable two-file commit (see CommitDayFiles and RecoverInterruptedDayCommit).
 
 #include "dukascopy.hpp"
 #include "failedrecordfiles.hpp"
@@ -27,6 +30,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -34,52 +38,18 @@
 
 namespace Dukascopy {
 
-    inline static const std::string infoUrl =
+namespace {
+
+    // ENDPOINTS
+
+    const std::string INSTRUMENT_INFO_URL =
         "https://jetta.dukascopy.com/v1/instruments/SPY.US-USD";
 
-    inline static const std::string ticksUrlBase =
+    const std::string TICKS_URL_BASE =
         "https://jetta.dukascopy.com/v1/ticks/SPY.US-USD/";
 
-    constexpr std::int64_t MILLISECONDS_PER_SECOND = 1000;
-    constexpr std::int64_t SECONDS_PER_MINUTE = 60;
-    constexpr std::int64_t MINUTES_PER_HOUR = 60;
-    constexpr std::int64_t HOURS_PER_DAY = 24;
-    constexpr std::int64_t SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR;
-    constexpr std::int64_t MILLISECONDS_PER_MINUTE = SECONDS_PER_MINUTE * MILLISECONDS_PER_SECOND;
-    constexpr std::int64_t MILLISECONDS_PER_HOUR = SECONDS_PER_HOUR * MILLISECONDS_PER_SECOND;
-    constexpr float MIDPOINT_AVERAGE_FACTOR = 0.5f;
-    constexpr int SESSION_OPEN_HOUR = 9;
-    constexpr int SESSION_OPEN_MINUTE = 30;
-    constexpr std::int64_t MAX_IN_SESSION_TICK_GAP_MINUTES = 5;
-    constexpr std::size_t FINGERPRINT_BUFFER_SIZE_BYTES = 64 * 1024;
-    constexpr std::size_t ML_RECORD_EXPECTED_SIZE_BYTES = 4;
-    constexpr long HTTP_SUCCESS_STATUS_MIN = 200;
-    constexpr long HTTP_SUCCESS_STATUS_MAX_EXCLUSIVE = 300;
-    constexpr int MIN_PROGRESS_WINDOW_WIDTH = 55;
-
-    // Regular US session length: 9:30 to 16:00 New York time (6.5 hours).
-    // Early closes require an exchange calendar and are not inferred from tick silence.
-    constexpr Common::UnixTimestamp sessionLengthSeconds = 23400;
-
-    // SPY is highly liquid during regular hours. A longer gap may indicate a
-    // truncated hourly response or an incomplete session rather than inactivity.
-    // This is an integrity heuristic, not proof that every source tick was delivered.
-    constexpr std::int64_t MAX_IN_SESSION_TICK_GAP_MS =
-        MAX_IN_SESSION_TICK_GAP_MINUTES * MILLISECONDS_PER_MINUTE;
-
-    enum CorpusOhlcColumn : std::size_t {
-        OPEN_BID_COLUMN,
-        HIGH_BID_COLUMN,
-        LOW_BID_COLUMN,
-        CLOSE_BID_COLUMN,
-        OPEN_ASK_COLUMN,
-        HIGH_ASK_COLUMN,
-        LOW_ASK_COLUMN,
-        CLOSE_ASK_COLUMN,
-        CORPUS_OHLC_COLUMN_COUNT
-    };
-
-    std::unordered_map<std::string, std::string> headers = {
+    // Headers copied from the Dukascopy web widget's browser requests.
+    const std::unordered_map<std::string, std::string> BROWSER_HEADERS = {
         { "Accept", "*/*" },
         { "Accept-Language", "en-US,en;q=0.6" },
         { "Cache-Control", "no-cache" },
@@ -97,44 +67,139 @@ namespace Dukascopy {
         { "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36" }
     };
 
+    constexpr long HTTP_SUCCESS_STATUS_MIN = 200;
+    constexpr long HTTP_SUCCESS_STATUS_MAX_EXCLUSIVE = 300;
+
+    // TIME UNITS
+
+    constexpr std::int64_t MILLISECONDS_PER_SECOND = 1000;
+    constexpr std::int64_t SECONDS_PER_MINUTE = 60;
+    constexpr std::int64_t MINUTES_PER_HOUR = 60;
+    constexpr std::int64_t HOURS_PER_DAY = 24;
+    constexpr std::int64_t SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR;
+    constexpr std::int64_t MILLISECONDS_PER_MINUTE = SECONDS_PER_MINUTE * MILLISECONDS_PER_SECOND;
+    constexpr std::int64_t MILLISECONDS_PER_HOUR = SECONDS_PER_HOUR * MILLISECONDS_PER_SECOND;
+
+    // REGULAR SESSION
+
+    // Session open in New York local time; DateTime converts it to UTC per date, following DST.
+    constexpr int SESSION_OPEN_HOUR = 9;
+    constexpr int SESSION_OPEN_MINUTE = 30;
+
+    // Regular US session length: 9:30 to 16:00 New York time (6.5 hours).
+    // Early closes require an exchange calendar and are not inferred from tick silence.
+    // Every exported day has exactly this many candles and records.
+    constexpr Common::UnixTimestamp SESSION_LENGTH_SECONDS = 23400;
+
+    // SPY is highly liquid during regular hours. A longer gap may indicate a
+    // truncated hourly response or an incomplete session rather than inactivity.
+    // This is an integrity heuristic, not proof that every source tick was delivered.
+    constexpr std::int64_t MAX_IN_SESSION_TICK_GAP_MINUTES = 5;
+    constexpr std::int64_t MAX_IN_SESSION_TICK_GAP_MS =
+        MAX_IN_SESSION_TICK_GAP_MINUTES * MILLISECONDS_PER_MINUTE;
+
+    // FILE FORMATS
+
+    // First line of every .corpus file; the rest are CorpusOhlcColumn-ordered CSV rows.
+    constexpr std::string_view CORPUS_MULTIPLIER_PREFIX = "multiplier=";
+
+    // First line of a .validated marker. Changing it invalidates every existing marker,
+    // which makes missing-only exports download every day again.
+    constexpr std::string_view VALIDATION_MARKER_HEADER = "sonny-dukascopy-full-session-v1";
+
+    // A .rec file is raw MLRecord bytes, so its expected size depends on this layout.
+    constexpr std::size_t ML_RECORD_EXPECTED_SIZE_BYTES = 4;
+    static_assert(sizeof(Core::MLRecord) == ML_RECORD_EXPECTED_SIZE_BYTES);
+
+    constexpr float MIDPOINT_AVERAGE_FACTOR = 0.5f;
+    constexpr std::size_t FINGERPRINT_BUFFER_SIZE_BYTES = 64 * 1024;
+
+    // PROGRESS VIEW
+
+    constexpr int MIN_PROGRESS_WINDOW_WIDTH = 55;
+
     /**
-     * @brief Holds one hourly response with delta-encoded prices and absolute volumes.
+     * @brief Column order of each candle row in a .corpus file.
+     */
+    enum CorpusOhlcColumn : std::size_t {
+        OPEN_BID_COLUMN,
+        HIGH_BID_COLUMN,
+        LOW_BID_COLUMN,
+        CLOSE_BID_COLUMN,
+        OPEN_ASK_COLUMN,
+        HIGH_ASK_COLUMN,
+        LOW_ASK_COLUMN,
+        CLOSE_ASK_COLUMN,
+        CORPUS_OHLC_COLUMN_COUNT
+    };
+
+    using CorpusCandleValues = std::array<std::int64_t, CORPUS_OHLC_COLUMN_COUNT>;
+
+    /**
+     * @brief One hourly Dukascopy tick response. Prices after the first tick are deltas
+     * in multiplier units; volumes are absolute.
      */
     struct ApiTickResponse {
         // MEMBERS
 
-        Common::UnixTimestamp Timestamp;
+        /** @brief Unix time of the hour's first tick, in milliseconds (JSON "timestamp"). */
+        Common::UnixTimestamp TimestampMs;
+
+        /** @brief Dollar value of one integer price unit (JSON "multiplier"). */
         float Multiplier;
-        float Ask;
-        float Bid;
 
-        // Deltas.
-        std::vector<std::int32_t> Times;
-        std::vector<std::int16_t> Asks;
-        std::vector<std::int16_t> Bids;
+        /** @brief Dollar ask price of the first tick (JSON "ask"). */
+        float AskPrice;
 
-        // Actual volume values.
+        /** @brief Dollar bid price of the first tick (JSON "bid"). */
+        float BidPrice;
+
+        /** @brief Milliseconds since the previous tick; the first is relative to TimestampMs (JSON "times"). */
+        std::vector<std::int32_t> TimeDeltasMs;
+
+        /** @brief Ask change from the previous tick, in multiplier units (JSON "asks"). */
+        std::vector<std::int16_t> AskDeltas;
+
+        /** @brief Bid change from the previous tick, in multiplier units (JSON "bids"). */
+        std::vector<std::int16_t> BidDeltas;
+
         std::vector<std::int32_t> AskVolumes;
         std::vector<std::int32_t> BidVolumes;
     };
 
     /**
-     * @brief Associates a decoded API response with its UTC hour.
+     * @brief Associates a parsed API response with the UTC hour it was requested for.
      */
     struct HourlyTickResponse {
         // MEMBERS
 
-        std::int64_t UtcHour;
+        /** @brief Hours since the Unix epoch (not the hour of day). */
+        std::int64_t EpochHour;
+
         ApiTickResponse Data;
     };
 
     /**
-     * @brief Stores one interval of bid and ask prices, volumes, and their price multiplier.
+     * @brief One decoded tick with an absolute time and absolute prices in multiplier units.
      */
-    struct OHLCV_BidAsk {
+    struct Tick {
         // MEMBERS
 
-        Common::UnixTimestamp Timestamp;
+        std::int64_t TimeMs;
+        std::int64_t Bid;
+        std::int64_t Ask;
+        std::uint32_t BidVolume;
+        std::uint32_t AskVolume;
+        float Multiplier;
+    };
+
+    /**
+     * @brief One second of bid and ask OHLC prices (in multiplier units) and summed volumes.
+     */
+    struct BidAskCandle {
+        // MEMBERS
+
+        Common::UnixTimestamp TimestampSeconds;
         std::int64_t OpenBid;
         std::int64_t HighBid;
         std::int64_t LowBid;
@@ -152,36 +217,40 @@ namespace Dukascopy {
     };
 
     /**
-     * @brief Builds the Dukascopy URL for a trading date.
+     * @brief Size and content hash that identify one validated file.
+     */
+    struct FileFingerprint {
+        // MEMBERS
+
+        std::uintmax_t SizeBytes;
+
+        /** @brief FNV-1a hash of the file contents. */
+        std::uint64_t Hash;
+    };
+
+    std::int64_t ToMilliseconds(const Common::UnixTimestamp seconds) {
+        return static_cast<std::int64_t>(seconds) * MILLISECONDS_PER_SECOND;
+    }
+
+    /**
+     * @brief Builds the Dukascopy tick URL prefix for a trading date; the UTC hour of day is appended per request.
      */
     std::string BuildTicksUrl(const Common::DateTime& dt) {
-
-        return ticksUrlBase +
+        return TICKS_URL_BASE +
             std::to_string(dt.GetYear()) + "/" +
             std::to_string(dt.GetMonth()) + "/" +
             std::to_string(dt.GetDay()) + "/";
     }
 
     /**
-    * @brief A single decoded tick with an absolute time and absolute integer prices.
-    */
-    struct Tick {
-        // MEMBERS
-
-        std::int64_t TimeMs;
-        std::int64_t Bid;
-        std::int64_t Ask;
-        std::uint32_t BidVolume;
-        std::uint32_t AskVolume;
-        float Multiplier;
-    };
-
-    /**
-    * @brief Decodes the delta-encoded hourly responses into absolute ticks ordered by time.
-    *
-    * @param tickResponses
-    * @return std::vector<Tick>
-    */
+     * @brief Decodes the delta-encoded hourly responses into absolute ticks ordered by time.
+     *
+     * @param tickResponses Responses for every UTC hour that intersects the session.
+     * @param sessionOpenMs Session open as Unix milliseconds.
+     * @param sessionCloseMs Session close as Unix milliseconds (exclusive).
+     * @return The ticks, or nothing if any hour is malformed, out of range, lacks an
+     *         in-session tick, or uses a different multiplier than the others.
+     */
     std::optional<std::vector<Tick>> DecodeTicks(
         const std::vector<HourlyTickResponse>& tickResponses,
         const std::int64_t sessionOpenMs,
@@ -193,12 +262,13 @@ namespace Dukascopy {
         for (const HourlyTickResponse& hourlyResponse : tickResponses) {
             const ApiTickResponse& response = hourlyResponse.Data;
             const float multiplier = response.Multiplier;
+            const std::size_t tickCount = response.TimeDeltasMs.size();
 
-            if (response.Times.empty() ||
-                response.Times.size() != response.Bids.size() ||
-                response.Times.size() != response.Asks.size() ||
-                response.Times.size() != response.BidVolumes.size() ||
-                response.Times.size() != response.AskVolumes.size()) {
+            if (tickCount == 0 ||
+                tickCount != response.BidDeltas.size() ||
+                tickCount != response.AskDeltas.size() ||
+                tickCount != response.BidVolumes.size() ||
+                tickCount != response.AskVolumes.size()) {
                 return std::nullopt;
             }
 
@@ -211,12 +281,12 @@ namespace Dukascopy {
                 return std::nullopt;
             }
 
-            const std::int64_t hourStartMs = hourlyResponse.UtcHour * MILLISECONDS_PER_HOUR;
+            const std::int64_t hourStartMs = hourlyResponse.EpochHour * MILLISECONDS_PER_HOUR;
             const std::int64_t hourEndMs = hourStartMs + MILLISECONDS_PER_HOUR;
 
-            auto runningBid = static_cast<std::int64_t>(std::round(response.Bid / multiplier));
-            auto runningAsk = static_cast<std::int64_t>(std::round(response.Ask / multiplier));
-            auto runningTime = static_cast<std::int64_t>(response.Timestamp);
+            auto runningBid = static_cast<std::int64_t>(std::round(response.BidPrice / multiplier));
+            auto runningAsk = static_cast<std::int64_t>(std::round(response.AskPrice / multiplier));
+            auto runningTimeMs = static_cast<std::int64_t>(response.TimestampMs);
 
             if (runningBid <= 0 || runningAsk < runningBid) {
                 return std::nullopt;
@@ -224,33 +294,34 @@ namespace Dukascopy {
 
             bool hasSessionTick = false;
 
-            for (std::size_t i = 0; i < response.Times.size(); ++i) {
-                const std::int64_t timeDelta = response.Times[i];
+            for (std::size_t i = 0; i < tickCount; ++i) {
+                const std::int64_t timeDeltaMs = response.TimeDeltasMs[i];
 
-                if (timeDelta < 0 ||
-                    runningTime > std::numeric_limits<std::int64_t>::max() - timeDelta) {
+                if (timeDeltaMs < 0 ||
+                    runningTimeMs > std::numeric_limits<std::int64_t>::max() - timeDeltaMs) {
                     return std::nullopt;
                 }
 
-                runningTime += timeDelta;
+                runningTimeMs += timeDeltaMs;
 
+                // The base bid/ask already is the first tick's price, so price deltas apply from the second tick.
                 if (i > 0) {
-                    runningBid += response.Bids[i];
-                    runningAsk += response.Asks[i];
+                    runningBid += response.BidDeltas[i];
+                    runningAsk += response.AskDeltas[i];
                 }
 
                 if (runningBid <= 0 || runningAsk < runningBid ||
-                    runningTime < hourStartMs || runningTime >= hourEndMs ||
+                    runningTimeMs < hourStartMs || runningTimeMs >= hourEndMs ||
                     response.BidVolumes[i] < 0 || response.AskVolumes[i] < 0) {
                     return std::nullopt;
                 }
 
-                if (runningTime >= sessionOpenMs && runningTime < sessionCloseMs) {
+                if (runningTimeMs >= sessionOpenMs && runningTimeMs < sessionCloseMs) {
                     hasSessionTick = true;
                 }
 
                 ticks.push_back(Tick{
-                    .TimeMs = runningTime,
+                    .TimeMs = runningTimeMs,
                     .Bid = runningBid,
                     .Ask = runningAsk,
                     .BidVolume = static_cast<std::uint32_t>(response.BidVolumes[i]),
@@ -278,9 +349,9 @@ namespace Dukascopy {
     /**
      * @brief Creates a zero-volume candle using one tick for all OHLC values.
      */
-    OHLCV_BidAsk FlatCandle(const Common::UnixTimestamp second, const Tick& tick) {
-        return OHLCV_BidAsk{
-            .Timestamp = second,
+    BidAskCandle FlatCandle(const Common::UnixTimestamp secondTimestamp, const Tick& tick) {
+        return BidAskCandle{
+            .TimestampSeconds = secondTimestamp,
             .OpenBid = tick.Bid,
             .HighBid = tick.Bid,
             .LowBid = tick.Bid,
@@ -299,10 +370,10 @@ namespace Dukascopy {
     }
 
     /**
-    * @brief Folds a tick into a candle that already holds an earlier tick from the same second.
-    */
-
-    bool AddTickToCandle(OHLCV_BidAsk& candle, const Tick& tick) {
+     * @brief Folds a tick into a candle from the same second.
+     * @return false if a summed volume would overflow.
+     */
+    bool AddTickToCandle(BidAskCandle& candle, const Tick& tick) {
         if (std::numeric_limits<std::uint32_t>::max() - candle.BidVolume < tick.BidVolume ||
             std::numeric_limits<std::uint32_t>::max() - candle.AskVolume < tick.AskVolume) {
             return false;
@@ -324,37 +395,35 @@ namespace Dukascopy {
     }
 
     /**
-    * @brief Builds exactly one candle per second of the regular session, so record N is always
-    * N seconds after the open. Seconds without ticks repeat the previous close with zero volume.
-    *
-    * @param ticks Decoded and validated ticks for the day.
-    * @param sessionOpen Session open as a Unix timestamp in seconds.
-    * @param sessionClose Session close as a Unix timestamp in seconds (exclusive).
-    * @return One candle per session second, or empty if no ticks fall inside the session.
-    */
-    std::optional<std::vector<OHLCV_BidAsk>>
+     * @brief Builds exactly one candle per second of the regular session, so record N is always
+     * N seconds after the open. Seconds without ticks repeat the previous close with zero volume.
+     *
+     * @param ticks Decoded and validated ticks for the day, ordered by time.
+     * @param sessionOpenSeconds Session open as a Unix timestamp in seconds.
+     * @param sessionCloseSeconds Session close as a Unix timestamp in seconds (exclusive).
+     * @return One candle per session second, or nothing if the session has no ticks, has a tick gap
+     *         longer than MAX_IN_SESSION_TICK_GAP_MS, cannot be anchored at the open, or overflows a volume.
+     */
+    std::optional<std::vector<BidAskCandle>>
     ExtractOneSecondCandlesticks(
         const std::vector<Tick>& ticks,
-        const Common::UnixTimestamp sessionOpen,
-        const Common::UnixTimestamp sessionClose) {
-        const auto toMs = [](const Common::UnixTimestamp seconds) {
-            return static_cast<std::int64_t>(seconds) * MILLISECONDS_PER_SECOND;
-        };
+        const Common::UnixTimestamp sessionOpenSeconds,
+        const Common::UnixTimestamp sessionCloseSeconds) {
+        const std::int64_t sessionOpenMs = ToMilliseconds(sessionOpenSeconds);
+        const std::int64_t sessionCloseMs = ToMilliseconds(sessionCloseSeconds);
 
-        const std::int64_t sessionOpenMs = toMs(sessionOpen);
-        const std::int64_t sessionCloseMs = toMs(sessionClose);
+        auto nextTick = std::ranges::lower_bound(ticks, sessionOpenMs, {}, &Tick::TimeMs);
+        const auto sessionEndTick = std::ranges::lower_bound(ticks, sessionCloseMs, {}, &Tick::TimeMs);
 
-        auto next = std::ranges::lower_bound(ticks, sessionOpenMs, {}, &Tick::TimeMs);
-        const auto sessionEnd = std::ranges::lower_bound(ticks, sessionCloseMs, {}, &Tick::TimeMs);
-
-        if (next == sessionEnd) {
+        if (nextTick == sessionEndTick) {
             return std::nullopt;
         }
 
-        // Reject long gaps in actual session activity. Shorter quiet periods are
+        // Reject long gaps in actual session activity, including from the open to the
+        // first tick and from the last tick to the close. Shorter quiet periods are
         // still represented by zero-volume candles carrying forward the last quote.
         std::int64_t previousTickMs = sessionOpenMs;
-        for (auto tick = next; tick != sessionEnd; ++tick) {
+        for (auto tick = nextTick; tick != sessionEndTick; ++tick) {
             if (tick->TimeMs - previousTickMs > MAX_IN_SESSION_TICK_GAP_MS) {
                 return std::nullopt;
             }
@@ -369,61 +438,58 @@ namespace Dukascopy {
         // Use the last quote before the open whenever one is available.
         // If there is no pre-open quote, an in-session quote must arrive during
         // the first second. Never backfill earlier seconds from a later quote.
-        const Tick* previous = nullptr;
+        const Tick* lastKnownTick = nullptr;
 
-        if (next != ticks.begin()) {
-            previous = &*std::prev(next);
+        if (nextTick != ticks.begin()) {
+            lastKnownTick = &*std::prev(nextTick);
         }
-        else if (next->TimeMs < sessionOpenMs + MILLISECONDS_PER_SECOND) {
-            previous = &*next;
+        else if (nextTick->TimeMs < sessionOpenMs + MILLISECONDS_PER_SECOND) {
+            lastKnownTick = &*nextTick;
         }
         else {
             return std::nullopt;
         }
 
-        std::vector<OHLCV_BidAsk> result;
-        result.reserve(static_cast<std::size_t>(sessionClose - sessionOpen));
+        std::vector<BidAskCandle> result;
+        result.reserve(static_cast<std::size_t>(sessionCloseSeconds - sessionOpenSeconds));
 
-        for (Common::UnixTimestamp second = sessionOpen; second < sessionClose; ++second) {
-            OHLCV_BidAsk candle{};
-            bool hasCandle = false;
+        for (Common::UnixTimestamp second = sessionOpenSeconds; second < sessionCloseSeconds; ++second) {
+            // Without ticks this second, carry the last known quote forward with zero volume.
+            BidAskCandle candle = FlatCandle(second, *lastKnownTick);
 
-            if (previous != nullptr) {
-                candle = FlatCandle(second, *previous);
-                hasCandle = true;
-            }
+            const std::int64_t secondEndMs = ToMilliseconds(second + 1);
+            bool isFirstTickInSecond = true;
 
-            const std::int64_t secondEndMs = toMs(second + 1);
-            bool firstTick = true;
-
-            for (; next != sessionEnd && next->TimeMs < secondEndMs; ++next) {
-                if (firstTick) {
-                    candle = FlatCandle(second, *next);
-                    firstTick = false;
-                    hasCandle = true;
+            for (; nextTick != sessionEndTick && nextTick->TimeMs < secondEndMs; ++nextTick) {
+                // The first tick sets the open; AddTickToCandle then counts its volume once.
+                if (isFirstTickInSecond) {
+                    candle = FlatCandle(second, *nextTick);
+                    isFirstTickInSecond = false;
                 }
 
-                if (AddTickToCandle(candle, *next) == false) {
+                if (AddTickToCandle(candle, *nextTick) == false) {
                     return std::nullopt;
                 }
 
-                previous = &*next;
-            }
-
-            // This can only happen when there is no known quote to carry forward.
-            if (hasCandle == false) {
-                return std::nullopt;
+                lastKnownTick = &*nextTick;
             }
 
             result.push_back(candle);
         }
 
-        if (result.size() != static_cast<std::size_t>(sessionLengthSeconds)) {
+        if (result.size() != static_cast<std::size_t>(SESSION_LENGTH_SECONDS)) {
             return std::nullopt;
         }
 
         return result;
     }
+
+    // Daily commit artifacts, all derived from the final file paths:
+    //   <file>.tmp                   Staged new file, written and checked before the commit.
+    //   <file>.bak                   Previous file, moved aside during the commit.
+    //   <corpus>.txn                 Commit in progress; records which final files existed before.
+    //   <corpus>.commit              Both new files are installed; only cleanup remains.
+    //   <corpus>.validated           Fingerprints of the installed pair (written after the commit).
 
     /**
      * @brief Returns the staging path used while writing a file.
@@ -453,11 +519,28 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Calculates a file size and FNV-1a fingerprint.
+     * @brief Returns the transaction marker path for a corpus file.
      */
-    std::optional<std::pair<std::uintmax_t, std::uint64_t>> CalculateFileFingerprint(
-        const std::filesystem::path& path)
-    {
+    std::filesystem::path BuildTransactionPath(const std::filesystem::path& corpusPath) {
+        std::filesystem::path transactionPath = corpusPath;
+        transactionPath += ".txn";
+        return transactionPath;
+    }
+
+    /**
+     * @brief Returns the commit marker path for a corpus file.
+     */
+    std::filesystem::path BuildCommitPath(const std::filesystem::path& corpusPath) {
+        std::filesystem::path commitPath = corpusPath;
+        commitPath += ".commit";
+        return commitPath;
+    }
+
+    /**
+     * @brief Calculates a file's size and FNV-1a hash.
+     * @return The fingerprint, or nothing if the file cannot be opened or fully read.
+     */
+    std::optional<FileFingerprint> CalculateFileFingerprint(const std::filesystem::path& path) {
         auto file = Common::Storage::OpenInputFile(path, std::ios::binary);
         if (file.is_open() == false) {
             return std::nullopt;
@@ -468,12 +551,12 @@ namespace Dukascopy {
         constexpr std::uint64_t FNV_PRIME = 1099511628211ull;
 
         std::uint64_t hash = FNV_OFFSET_BASIS;
-        std::uintmax_t fileSize = 0;
+        std::uintmax_t fileSizeBytes = 0;
         char buffer[FINGERPRINT_BUFFER_SIZE_BYTES];
 
         while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0) {
             const std::streamsize bytesRead = file.gcount();
-            fileSize += static_cast<std::uintmax_t>(bytesRead);
+            fileSizeBytes += static_cast<std::uintmax_t>(bytesRead);
 
             for (std::streamsize i = 0; i < bytesRead; ++i) {
                 hash ^= static_cast<unsigned char>(buffer[i]);
@@ -485,7 +568,7 @@ namespace Dukascopy {
             return std::nullopt;
         }
 
-        return std::pair{ fileSize, hash };
+        return FileFingerprint{ .SizeBytes = fileSizeBytes, .Hash = hash };
     }
 
     /**
@@ -504,25 +587,16 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Returns the transaction marker path for a corpus file.
-     */
-    std::filesystem::path BuildTransactionPath(const std::filesystem::path& path) {
-        std::filesystem::path transactionPath = path;
-        transactionPath += ".txn";
-        return transactionPath;
-    }
-
-    /**
-     * @brief Returns the commit marker path for a corpus file.
-     */
-    std::filesystem::path BuildCommitPath(const std::filesystem::path& path) {
-        std::filesystem::path commitPath = path;
-        commitPath += ".commit";
-        return commitPath;
-    }
-
-    /**
-     * @brief Recovers or cleans up artifacts from an interrupted daily file commit.
+     * @brief Brings a day's files back to a consistent state after an interrupted CommitDayFiles.
+     *
+     * - Commit marker present: both new files were installed, so keep them and finish cleanup.
+     * - Transaction marker present (no commit marker): roll back by restoring backups, and
+     *   delete final files that did not exist before the commit started.
+     * - Backups without a transaction marker: the state is ambiguous, so refuse to touch anything.
+     * Stale staged files are removed in every recoverable case.
+     *
+     * Safe to call when nothing was interrupted; it then only removes stale staged files.
+     * @return false if the files could not be inspected or restored; the day must not be modified.
      */
     bool RecoverInterruptedDayCommit(const std::filesystem::path& corpusPath, const std::filesystem::path& recordsPath) {
         const std::filesystem::path corpusBackup = BuildBackupPath(corpusPath);
@@ -562,6 +636,7 @@ namespace Dukascopy {
         if (hasCommit) {
             // Both new files were installed before the commit marker was written.
             // Keep them and finish best-effort cleanup after an interrupted cleanup.
+            // The commit marker is removed last so this branch is taken again if cleanup stops early.
             if (RemoveFileIfExists(corpusBackup) == false ||
                 RemoveFileIfExists(recordsBackup) == false ||
                 RemoveFileIfExists(corpusTemporary) == false ||
@@ -585,6 +660,8 @@ namespace Dukascopy {
                 return false;
             }
 
+            // A backup means the original was moved aside; put it back over any partial install.
+            // Without a backup, a final file is only removed if it is new (installed by this commit).
             if (hasCorpusBackup) {
                 if (RemoveFileIfExists(corpusPath) == false) {
                     return false;
@@ -641,14 +718,72 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Checks that corpus and record files have a complete valid structure.
+     * @brief Parses one CorpusOhlcColumn-ordered candle row of a .corpus file.
+     * @return The values, or nothing unless the row has exactly eight comma-separated positive integers.
+     */
+    std::optional<CorpusCandleValues> ParseCorpusCandleLine(const std::string& line) {
+        CorpusCandleValues values{};
+        std::size_t valueStart = 0;
+
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            const bool isLastColumn = i == values.size() - 1;
+            const std::size_t comma = line.find(',', valueStart);
+            const std::size_t valueEnd = isLastColumn ? line.size() : comma;
+
+            const bool hasExtraColumn = isLastColumn && comma != std::string::npos;
+            const bool isMissingColumn = isLastColumn == false && comma == std::string::npos;
+            if (hasExtraColumn || isMissingColumn || valueEnd <= valueStart) {
+                return std::nullopt;
+            }
+
+            const auto [parsedEnd, parseError] = std::from_chars(
+                line.data() + valueStart,
+                line.data() + valueEnd,
+                values[i]
+            );
+
+            if (parseError != std::errc{} || parsedEnd != line.data() + valueEnd || values[i] <= 0) {
+                return std::nullopt;
+            }
+
+            valueStart = valueEnd + 1;
+        }
+
+        return values;
+    }
+
+    /**
+     * @brief Checks that open and close lie within [low, high].
+     */
+    bool IsConsistentOhlc(
+        const std::int64_t open,
+        const std::int64_t high,
+        const std::int64_t low,
+        const std::int64_t close)
+    {
+        return high >= open && high >= close &&
+            low <= open && low <= close && high >= low;
+    }
+
+    /**
+     * @brief Checks a parsed candle row: each side is consistent OHLC, and the ask is never below
+     * the bid, matching the uncrossed quotes that DecodeTicks admits.
+     */
+    bool IsValidCorpusCandle(const CorpusCandleValues& values) {
+        return IsConsistentOhlc(values[OPEN_BID_COLUMN], values[HIGH_BID_COLUMN], values[LOW_BID_COLUMN], values[CLOSE_BID_COLUMN]) &&
+            IsConsistentOhlc(values[OPEN_ASK_COLUMN], values[HIGH_ASK_COLUMN], values[LOW_ASK_COLUMN], values[CLOSE_ASK_COLUMN]) &&
+            values[OPEN_ASK_COLUMN] >= values[OPEN_BID_COLUMN] && values[HIGH_ASK_COLUMN] >= values[HIGH_BID_COLUMN] &&
+            values[LOW_ASK_COLUMN] >= values[LOW_BID_COLUMN] && values[CLOSE_ASK_COLUMN] >= values[CLOSE_BID_COLUMN];
+    }
+
+    /**
+     * @brief Checks that the corpus and record files hold one complete, well-formed regular session.
+     * This reads both files fully but does not compare them with the validation marker.
      */
     bool HasCompleteDayStructure(
         const std::filesystem::path& corpusPath,
         const std::filesystem::path& recordsPath)
     {
-        static_assert(sizeof(Core::MLRecord) == ML_RECORD_EXPECTED_SIZE_BYTES);
-
         std::error_code error;
 
         if (Common::Storage::FileExists(corpusPath, error) == false || error) {
@@ -660,7 +795,7 @@ namespace Dukascopy {
         }
 
         const std::uintmax_t expectedRecordBytes =
-            static_cast<std::uintmax_t>(sessionLengthSeconds) * sizeof(Core::MLRecord);
+            static_cast<std::uintmax_t>(SESSION_LENGTH_SECONDS) * sizeof(Core::MLRecord);
 
         const std::uintmax_t actualRecordBytes = Common::Storage::FileSize(recordsPath, error);
         if (error || actualRecordBytes != expectedRecordBytes) {
@@ -674,11 +809,11 @@ namespace Dukascopy {
 
         std::string line;
         if (!std::getline(corpusFileStream, line) ||
-            line.starts_with("multiplier=") == false) {
+            line.starts_with(CORPUS_MULTIPLIER_PREFIX) == false) {
             return false;
         }
 
-        const std::string multiplierText = line.substr(std::string("multiplier=").size());
+        const std::string multiplierText = line.substr(CORPUS_MULTIPLIER_PREFIX.size());
         float multiplier = 0.0f;
         const auto [multiplierEnd, multiplierError] = std::from_chars(
             multiplierText.data(),
@@ -694,45 +829,8 @@ namespace Dukascopy {
 
         std::size_t candleCount = 0;
         while (std::getline(corpusFileStream, line)) {
-            std::array<std::int64_t, CORPUS_OHLC_COLUMN_COUNT> values{};
-            std::size_t valueStart = 0;
-
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                const std::size_t comma = line.find(',', valueStart);
-                const std::size_t valueEnd =
-                    i == values.size() - 1 ? line.size() : comma;
-
-                if ((i == values.size() - 1 && comma != std::string::npos) ||
-                    (i != values.size() - 1 && comma == std::string::npos) ||
-                    valueEnd <= valueStart) {
-                    return false;
-                }
-
-                const auto [parsedEnd, parseError] = std::from_chars(
-                    line.data() + valueStart,
-                    line.data() + valueEnd,
-                    values[i]
-                );
-
-                if (parseError != std::errc{} || parsedEnd != line.data() + valueEnd || values[i] <= 0) {
-                    return false;
-                }
-
-                valueStart = valueEnd + 1;
-            }
-
-            const auto validOhlc = [](const std::int64_t open,
-                                      const std::int64_t high,
-                                      const std::int64_t low,
-                                      const std::int64_t close) {
-                return high >= open && high >= close &&
-                    low <= open && low <= close && high >= low;
-            };
-
-            if (validOhlc(values[OPEN_BID_COLUMN], values[HIGH_BID_COLUMN], values[LOW_BID_COLUMN], values[CLOSE_BID_COLUMN]) == false ||
-                validOhlc(values[OPEN_ASK_COLUMN], values[HIGH_ASK_COLUMN], values[LOW_ASK_COLUMN], values[CLOSE_ASK_COLUMN]) == false ||
-                values[OPEN_ASK_COLUMN] < values[OPEN_BID_COLUMN] || values[HIGH_ASK_COLUMN] < values[HIGH_BID_COLUMN] ||
-                values[LOW_ASK_COLUMN] < values[LOW_BID_COLUMN] || values[CLOSE_ASK_COLUMN] < values[CLOSE_BID_COLUMN]) {
+            const std::optional<CorpusCandleValues> values = ParseCorpusCandleLine(line);
+            if (values.has_value() == false || IsValidCorpusCandle(*values) == false) {
                 return false;
             }
 
@@ -740,7 +838,7 @@ namespace Dukascopy {
         }
 
         if (corpusFileStream.eof() == false ||
-            candleCount != static_cast<std::size_t>(sessionLengthSeconds)) {
+            candleCount != static_cast<std::size_t>(SESSION_LENGTH_SECONDS)) {
             return false;
         }
 
@@ -753,11 +851,7 @@ namespace Dukascopy {
         std::size_t recordCount = 0;
 
         while (recordsFileStream.read(reinterpret_cast<char*>(&record), sizeof(record))) {
-            if (std::isfinite(record.MidDelta) == false
-                // std::isfinite(record.spread_delta) == false ||
-                // std::isfinite(record.volume) == false ||
-                // record.volume < 0.0f
-            ) {
+            if (std::isfinite(record.MidDelta) == false) {
                 return false;
             }
 
@@ -765,11 +859,12 @@ namespace Dukascopy {
         }
 
         return recordsFileStream.eof() &&
-            recordCount == static_cast<std::size_t>(sessionLengthSeconds);
+            recordCount == static_cast<std::size_t>(SESSION_LENGTH_SECONDS);
     }
 
     /**
-     * @brief Checks the daily files against their validation marker and fingerprints.
+     * @brief Checks that the daily files are structurally complete and still match the
+     * fingerprints in their validation marker. A missing or stale marker means "not complete".
      */
     bool IsCompleteDayOnDisk(
         const std::filesystem::path& corpusPath,
@@ -787,28 +882,27 @@ namespace Dukascopy {
         }
 
         auto validationFile = Common::Storage::OpenInputFile(BuildValidationPath(corpusPath));
-        std::string validationLabel;
-        std::uintmax_t expectedCorpusSize = 0;
-        std::uint64_t expectedCorpusHash = 0;
-        std::uintmax_t expectedRecordsSize = 0;
-        std::uint64_t expectedRecordsHash = 0;
+        std::string validationHeader;
+        FileFingerprint expectedCorpus{};
+        FileFingerprint expectedRecords{};
 
         if (validationFile.is_open() == false ||
-            !std::getline(validationFile, validationLabel) ||
-            validationLabel != "sonny-dukascopy-full-session-v1" ||
-            !(validationFile >> expectedCorpusSize >> expectedCorpusHash) ||
-            !(validationFile >> expectedRecordsSize >> expectedRecordsHash)) {
+            !std::getline(validationFile, validationHeader) ||
+            validationHeader != VALIDATION_MARKER_HEADER ||
+            !(validationFile >> expectedCorpus.SizeBytes >> expectedCorpus.Hash) ||
+            !(validationFile >> expectedRecords.SizeBytes >> expectedRecords.Hash)) {
             return false;
         }
 
-        return corpusFingerprint->first == expectedCorpusSize &&
-            corpusFingerprint->second == expectedCorpusHash &&
-            recordsFingerprint->first == expectedRecordsSize &&
-            recordsFingerprint->second == expectedRecordsHash;
+        return corpusFingerprint->SizeBytes == expectedCorpus.SizeBytes &&
+            corpusFingerprint->Hash == expectedCorpus.Hash &&
+            recordsFingerprint->SizeBytes == expectedRecords.SizeBytes &&
+            recordsFingerprint->Hash == expectedRecords.Hash;
     }
 
     /**
-     * @brief Writes fingerprints that identify the validated daily files.
+     * @brief Writes the validation marker that lets missing-only exports skip this day.
+     * Runs after CommitDayFiles; if it fails or is interrupted, the day is only re-downloaded later.
      */
     bool WriteDayValidationMarker(
         const std::filesystem::path& corpusPath,
@@ -823,8 +917,7 @@ namespace Dukascopy {
         }
 
         const std::filesystem::path validationPath = BuildValidationPath(corpusPath);
-        std::filesystem::path temporaryPath = validationPath;
-        temporaryPath += ".tmp";
+        const std::filesystem::path temporaryPath = BuildTemporaryPath(validationPath);
 
         if (RemoveFileIfExists(temporaryPath) == false) {
             return false;
@@ -838,9 +931,9 @@ namespace Dukascopy {
             }
 
             validationFile
-                << "sonny-dukascopy-full-session-v1\n"
-                << corpusFingerprint->first << ' ' << corpusFingerprint->second << '\n'
-                << recordsFingerprint->first << ' ' << recordsFingerprint->second << '\n';
+                << VALIDATION_MARKER_HEADER << '\n'
+                << corpusFingerprint->SizeBytes << ' ' << corpusFingerprint->Hash << '\n'
+                << recordsFingerprint->SizeBytes << ' ' << recordsFingerprint->Hash << '\n';
             validationFile.flush();
             if (validationFile.fail()) {
                 Logger::Error("Could not write the daily validation marker.", true);
@@ -871,7 +964,12 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Replaces the daily corpus and record files using a recoverable commit.
+     * @brief Replaces the daily corpus and record files with the staged files as one recoverable unit.
+     *
+     * Steps: write the transaction marker (which originals existed), move originals to backups,
+     * install both staged files, write the commit marker, then remove backups and markers.
+     * Any failure before the commit marker rolls back through RecoverInterruptedDayCommit, as does
+     * the next run after a crash. Refuses to start while artifacts of an earlier commit remain.
      */
     bool CommitDayFiles(
         const std::filesystem::path& corpusTemporary,
@@ -978,13 +1076,14 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Writes the daily OHLC values to a corpus file.
+     * @brief Writes the daily candles as a .corpus file: a multiplier line, then one
+     * CorpusOhlcColumn-ordered row of integer prices per second.
      */
     bool SaveDayCorpusToDisk(
-        const std::vector<OHLCV_BidAsk>& candleSticks,
+        const std::vector<BidAskCandle>& candleSticks,
         const std::filesystem::path& outputPath)
     {
-        if (candleSticks.size() != static_cast<std::size_t>(sessionLengthSeconds)) {
+        if (candleSticks.size() != static_cast<std::size_t>(SESSION_LENGTH_SECONDS)) {
             Logger::Error("Refusing to write a corpus that does not contain a complete regular session.", true);
             return false;
         }
@@ -1003,22 +1102,22 @@ namespace Dukascopy {
             return false;
         }
 
-        // The multiplier is metadata for the entire file, so write it once.
+        // DecodeTicks guarantees one multiplier per day, so it is written once as file metadata.
         corpusFileStream
-            << "multiplier="
+            << CORPUS_MULTIPLIER_PREFIX
             << candleSticks.front().Multiplier
             << '\n';
 
-        for (const OHLCV_BidAsk& bidAsk : candleSticks) {
+        for (const BidAskCandle& candle : candleSticks) {
             corpusFileStream
-                << bidAsk.OpenBid << ','
-                << bidAsk.HighBid << ','
-                << bidAsk.LowBid << ','
-                << bidAsk.CloseBid << ','
-                << bidAsk.OpenAsk << ','
-                << bidAsk.HighAsk << ','
-                << bidAsk.LowAsk << ','
-                << bidAsk.CloseAsk
+                << candle.OpenBid << ','
+                << candle.HighBid << ','
+                << candle.LowBid << ','
+                << candle.CloseBid << ','
+                << candle.OpenAsk << ','
+                << candle.HighAsk << ','
+                << candle.LowAsk << ','
+                << candle.CloseAsk
                 << '\n';
         }
 
@@ -1038,13 +1137,14 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Writes the daily candle data as binary ML records.
+     * @brief Writes the daily candles as a .rec file of raw Core::MLRecord values, one per second.
+     * Each MidDelta is the change in close mid price (dollars) from the previous second; the first is 0.
      */
     bool SaveDayRecordsToDisk(
-        const std::vector<OHLCV_BidAsk>& candleSticks,
+        const std::vector<BidAskCandle>& candleSticks,
         const std::filesystem::path& outputPath)
     {
-        if (candleSticks.size() != static_cast<std::size_t>(sessionLengthSeconds)) {
+        if (candleSticks.size() != static_cast<std::size_t>(SESSION_LENGTH_SECONDS)) {
             Logger::Error("Refusing to write records that do not contain a complete regular session.", true);
             return false;
         }
@@ -1066,38 +1166,24 @@ namespace Dukascopy {
             return false;
         }
 
-        static_assert(sizeof(Core::MLRecord) == ML_RECORD_EXPECTED_SIZE_BYTES);
-
         const float multiplier = candleSticks.front().Multiplier;
 
-        const auto getMid =
-            [multiplier](const OHLCV_BidAsk& candle) -> float {
-                const float bid = static_cast<float>(candle.CloseBid) * multiplier;
-                const float ask = static_cast<float>(candle.CloseAsk) * multiplier;
-                return (bid + ask) * MIDPOINT_AVERAGE_FACTOR;
+        const auto closeMidPrice =
+            [multiplier](const BidAskCandle& candle) -> float {
+                const float bidPrice = static_cast<float>(candle.CloseBid) * multiplier;
+                const float askPrice = static_cast<float>(candle.CloseAsk) * multiplier;
+                return (bidPrice + askPrice) * MIDPOINT_AVERAGE_FACTOR;
             };
 
-        // const auto getSpread =
-        //     [multiplier](const OHLCV_BidAsk& candle) -> float {
-        //         const float bid = static_cast<float>(candle.CloseBid) * multiplier;
-        //         const float ask = static_cast<float>(candle.CloseAsk) * multiplier;
-        //         return ask - bid;
-        //     };
-
-        float previousMid = getMid(candleSticks.front());
-        // float previousSpread = getSpread(candleSticks.front());
+        // The open has no previous second to compare against.
+        constexpr float FIRST_RECORD_MID_DELTA = 0.0f;
+        float previousMidPrice = closeMidPrice(candleSticks.front());
 
         for (std::size_t i = 0; i < candleSticks.size(); ++i) {
-            constexpr float firstDeltaSentinel = 0.0f;
-
-            const OHLCV_BidAsk& candle = candleSticks[i];
-            const float mid = getMid(candle);
-            // const float spread = getSpread(candle);
+            const float midPrice = closeMidPrice(candleSticks[i]);
 
             const Core::MLRecord record{
-                .MidDelta = i == 0 ? firstDeltaSentinel : mid - previousMid
-                // .spread_delta = i == 0 ? firstDeltaSentinel : spread - previousSpread,
-                // .volume = static_cast<float>(candle.BidVolume)
+                .MidDelta = i == 0 ? FIRST_RECORD_MID_DELTA : midPrice - previousMidPrice
             };
 
             recFileStream.write(
@@ -1110,8 +1196,7 @@ namespace Dukascopy {
                 return false;
             }
 
-            previousMid = mid;
-            // previousSpread = spread;
+            previousMidPrice = midPrice;
         }
 
         recFileStream.flush();
@@ -1131,6 +1216,7 @@ namespace Dukascopy {
 
     /**
      * @brief Executes a request and parses a successful response as JSON.
+     * @return The parsed body, or nothing (with a logged warning, except for an empty body) on failure.
      */
     std::optional<Common::JsonUtility> FetchJson(
         Client::SimpleCurlWrapper& curlWrapper,
@@ -1168,24 +1254,24 @@ namespace Dukascopy {
     }
 
     /**
-    * @brief Reads one hour of tick data from its JSON response.
-    *
-    * @param hourJson
-    * @return The tick data, or nothing if any required field is missing or invalid.
-    */
+     * @brief Reads one hour of tick data from its JSON response.
+     *
+     * Missing or mistyped fields keep their zero defaults and are then rejected by the range checks.
+     * @return The tick data, or nothing if any required field is missing or invalid.
+     */
     std::optional<ApiTickResponse> ParseTickResponse(const Common::JsonUtility& hourJson) {
-        ApiTickResponse res{};
+        ApiTickResponse response{};
 
         try {
-            hourJson.TryGet<Common::UnixTimestamp>("timestamp", res.Timestamp);
-            hourJson.TryGet<float>("multiplier", res.Multiplier);
-            hourJson.TryGet<float>("bid", res.Bid);
-            hourJson.TryGet<float>("ask", res.Ask);
-            hourJson.TryGet<std::vector<std::int32_t>>("times", res.Times);
-            hourJson.TryGet<std::vector<std::int16_t>>("asks", res.Asks);
-            hourJson.TryGet<std::vector<std::int16_t>>("bids", res.Bids);
-            hourJson.TryGet<std::vector<std::int32_t>>("askVolumes", res.AskVolumes);
-            hourJson.TryGet<std::vector<std::int32_t>>("bidVolumes", res.BidVolumes);
+            hourJson.TryGet<Common::UnixTimestamp>("timestamp", response.TimestampMs);
+            hourJson.TryGet<float>("multiplier", response.Multiplier);
+            hourJson.TryGet<float>("bid", response.BidPrice);
+            hourJson.TryGet<float>("ask", response.AskPrice);
+            hourJson.TryGet<std::vector<std::int32_t>>("times", response.TimeDeltasMs);
+            hourJson.TryGet<std::vector<std::int16_t>>("asks", response.AskDeltas);
+            hourJson.TryGet<std::vector<std::int16_t>>("bids", response.BidDeltas);
+            hourJson.TryGet<std::vector<std::int32_t>>("askVolumes", response.AskVolumes);
+            hourJson.TryGet<std::vector<std::int32_t>>("bidVolumes", response.BidVolumes);
         }
         catch (const std::exception& exception) {
             Logger::Warning(
@@ -1195,36 +1281,102 @@ namespace Dukascopy {
             return std::nullopt;
         }
 
-        if (res.Timestamp <= 0 ||
-            std::isfinite(res.Multiplier) == false || res.Multiplier <= 0.0f ||
-            std::isfinite(res.Bid) == false || res.Bid <= 0.0f ||
-            std::isfinite(res.Ask) == false || res.Ask < res.Bid) {
+        if (response.TimestampMs <= 0 ||
+            std::isfinite(response.Multiplier) == false || response.Multiplier <= 0.0f ||
+            std::isfinite(response.BidPrice) == false || response.BidPrice <= 0.0f ||
+            std::isfinite(response.AskPrice) == false || response.AskPrice < response.BidPrice) {
             Logger::Warning("Hourly response contains invalid timestamp, multiplier, bid, or ask values.", true);
             return std::nullopt;
         }
 
-        const std::size_t tickCount = res.Times.size();
+        const std::size_t tickCount = response.TimeDeltasMs.size();
         if (tickCount == 0 ||
-            res.Asks.size() != tickCount ||
-            res.Bids.size() != tickCount ||
-            res.AskVolumes.size() != tickCount ||
-            res.BidVolumes.size() != tickCount) {
+            response.AskDeltas.size() != tickCount ||
+            response.BidDeltas.size() != tickCount ||
+            response.AskVolumes.size() != tickCount ||
+            response.BidVolumes.size() != tickCount) {
             Logger::Warning("Hourly response arrays are empty or have different lengths; rejecting the response.", true);
             return std::nullopt;
         }
 
-        if (std::ranges::any_of(res.Times, [](const std::int32_t value) { return value < 0; }) ||
-            std::ranges::any_of(res.AskVolumes, [](const std::int32_t value) { return value < 0; }) ||
-            std::ranges::any_of(res.BidVolumes, [](const std::int32_t value) { return value < 0; })) {
+        const auto isNegative = [](const std::int32_t value) { return value < 0; };
+        if (std::ranges::any_of(response.TimeDeltasMs, isNegative) ||
+            std::ranges::any_of(response.AskVolumes, isNegative) ||
+            std::ranges::any_of(response.BidVolumes, isNegative)) {
             Logger::Warning("Hourly response contains negative time deltas or volumes.", true);
             return std::nullopt;
         }
 
-        return res;
+        return response;
     }
 
     /**
-     * @brief Fetches, validates, and writes one complete trading day.
+     * @brief Downloads and parses every UTC hour that intersects the regular session.
+     * @return The responses in hour order, or nothing (after logging why the day was rejected).
+     */
+    std::optional<std::vector<HourlyTickResponse>> FetchSessionHours(
+        const Common::DateTime& dt,
+        const Common::UnixTimestamp sessionOpenSeconds,
+        const Common::UnixTimestamp sessionCloseSeconds,
+        Client::SimpleCurlWrapper& curlWrapper)
+    {
+        // Dukascopy's endpoint is addressed by UTC hour. Derive the exact hours
+        // intersecting this New York session instead of assuming a fixed DST offset.
+        const std::int64_t firstEpochHour = sessionOpenSeconds / SECONDS_PER_HOUR;
+        const std::int64_t lastEpochHour = (sessionCloseSeconds - 1) / SECONDS_PER_HOUR;
+
+        // Pairing the trading date with a UTC hour of day is safe because the regular
+        // session (13:30-21:00 UTC across DST) never crosses UTC midnight.
+        const std::string ticksUrl = BuildTicksUrl(dt);
+        std::vector<HourlyTickResponse> tickResponses;
+        tickResponses.reserve(static_cast<std::size_t>(lastEpochHour - firstEpochHour + 1));
+
+        Client::CurlRequest hourRequest("");
+        hourRequest.AddHeader(BROWSER_HEADERS);
+
+        for (std::int64_t epochHour = firstEpochHour; epochHour <= lastEpochHour; ++epochHour) {
+            const int utcHourOfDay = static_cast<int>(epochHour % HOURS_PER_DAY);
+
+            hourRequest.ReassignUri(ticksUrl + std::to_string(utcHourOfDay));
+
+            const std::optional<Common::JsonUtility> hourJson = FetchJson(curlWrapper, hourRequest);
+            if (hourJson.has_value() == false) {
+                Logger::Warning(
+                    std::format(
+                        "Day rejected: {} (no usable response for UTC hour {}).",
+                        dt.ToString_Date(),
+                        utcHourOfDay
+                    ),
+                    true
+                );
+                return std::nullopt;
+            }
+
+            std::optional<ApiTickResponse> response = ParseTickResponse(*hourJson);
+            if (response.has_value() == false) {
+                Logger::Warning(
+                    std::format(
+                        "Day rejected: {} (invalid data for UTC hour {}).",
+                        dt.ToString_Date(),
+                        utcHourOfDay
+                    ),
+                    true
+                );
+                return std::nullopt;
+            }
+
+            tickResponses.push_back(HourlyTickResponse{
+                .EpochHour = epochHour,
+                .Data = std::move(*response)
+            });
+        }
+
+        return tickResponses;
+    }
+
+    /**
+     * @brief Fetches, validates, and writes one complete trading day, replacing any existing files.
+     * @return true only if both files were committed and their validation marker was written.
      */
     bool ExportFullDay(const Common::DateTime& dt, Client::SimpleCurlWrapper& curlWrapper) {
         const std::filesystem::path corpusPath = Common::Storage::CORPUS_BASE_PATH / (dt.ToString_Date() + ".corpus");
@@ -1240,64 +1392,20 @@ namespace Dukascopy {
         }
 
         // New York time is used here so the session follows US daylight-saving changes.
-        const Common::UnixTimestamp sessionOpen = Common::DateTime(
+        const Common::UnixTimestamp sessionOpenSeconds = Common::DateTime(
             dt.GetYear(), dt.GetMonth(), dt.GetDay(), SESSION_OPEN_HOUR, SESSION_OPEN_MINUTE, 0, true
         ).GetTimestamp();
+        const Common::UnixTimestamp sessionCloseSeconds = sessionOpenSeconds + SESSION_LENGTH_SECONDS;
 
-        const Common::UnixTimestamp sessionClose = sessionOpen + sessionLengthSeconds;
-        const std::int64_t sessionOpenMs = static_cast<std::int64_t>(sessionOpen) * MILLISECONDS_PER_SECOND;
-        const std::int64_t sessionCloseMs = static_cast<std::int64_t>(sessionClose) * MILLISECONDS_PER_SECOND;
-
-        // Dukascopy's endpoint is addressed by UTC hour. Derive the exact hours
-        // intersecting this New York session instead of assuming a fixed DST offset.
-        const std::int64_t firstUtcHour = static_cast<std::int64_t>(sessionOpen) / SECONDS_PER_HOUR;
-        const std::int64_t lastUtcHour = (static_cast<std::int64_t>(sessionClose) - 1) / SECONDS_PER_HOUR;
-
-        const std::string ticksUrl = BuildTicksUrl(dt);
-        std::vector<HourlyTickResponse> tickResponses;
-        tickResponses.reserve(static_cast<std::size_t>(lastUtcHour - firstUtcHour + 1));
-
-        Client::CurlRequest hourRequest("");
-        hourRequest.AddHeader(headers);
-
-        for (std::int64_t utcHour = firstUtcHour; utcHour <= lastUtcHour; ++utcHour) {
-            const int hourOfDay = static_cast<int>(utcHour % HOURS_PER_DAY);
-
-            hourRequest.ReassignUri(ticksUrl + std::to_string(hourOfDay));
-
-            const std::optional<Common::JsonUtility> hourJson = FetchJson(curlWrapper, hourRequest);
-            if (hourJson.has_value() == false) {
-                Logger::Warning(
-                    std::format(
-                        "Day rejected: {} (no usable response for UTC hour {}).",
-                        dt.ToString_Date(),
-                        hourOfDay
-                    ),
-                    true
-                );
-                return false;
-            }
-
-            std::optional<ApiTickResponse> response = ParseTickResponse(*hourJson);
-            if (response.has_value() == false) {
-                Logger::Warning(
-                    std::format(
-                        "Day rejected: {} (invalid data for UTC hour {}).",
-                        dt.ToString_Date(),
-                        hourOfDay
-                    ),
-                    true
-                );
-                return false;
-            }
-
-            tickResponses.push_back(HourlyTickResponse{
-                .UtcHour = utcHour,
-                .Data = std::move(*response)
-            });
+        const std::optional<std::vector<HourlyTickResponse>> tickResponses =
+            FetchSessionHours(dt, sessionOpenSeconds, sessionCloseSeconds, curlWrapper);
+        if (tickResponses.has_value() == false) {
+            return false;
         }
 
-        const std::optional<std::vector<Tick>> ticks = DecodeTicks(tickResponses, sessionOpenMs, sessionCloseMs);
+        const std::optional<std::vector<Tick>> ticks = DecodeTicks(
+            *tickResponses, ToMilliseconds(sessionOpenSeconds), ToMilliseconds(sessionCloseSeconds)
+        );
 
         if (ticks.has_value() == false) {
             Logger::Warning(
@@ -1310,10 +1418,11 @@ namespace Dukascopy {
             return false;
         }
 
-        const std::optional<std::vector<OHLCV_BidAsk>> candleSticks = ExtractOneSecondCandlesticks(*ticks, sessionOpen, sessionClose);
+        const std::optional<std::vector<BidAskCandle>> candleSticks =
+            ExtractOneSecondCandlesticks(*ticks, sessionOpenSeconds, sessionCloseSeconds);
 
         if (candleSticks.has_value() == false ||
-            candleSticks->size() != static_cast<std::size_t>(sessionLengthSeconds)) {
+            candleSticks->size() != static_cast<std::size_t>(SESSION_LENGTH_SECONDS)) {
             Logger::Warning(
                 std::format(
                     "Day rejected: {} (could not construct a complete, correctly anchored session).",
@@ -1341,6 +1450,7 @@ namespace Dukascopy {
             return false;
         }
 
+        // Re-read what was actually written, so a short or corrupt write never reaches the commit.
         if (HasCompleteDayStructure(corpusTemporary, recordsTemporary) == false) {
             RemoveFileIfExists(corpusTemporary);
             RemoveFileIfExists(recordsTemporary);
@@ -1382,17 +1492,62 @@ namespace Dukascopy {
     }
 
     /**
-     * @brief Runs the configured historical corpus export and updates progress.
+     * @brief Recovers one weekday's files, then downloads it unless a validated copy may be kept.
+     * Exceptions are logged here so one bad day does not stop the whole export.
+     * @return true if the day is complete on disk afterwards.
      */
-    void BeginCorpusExport(bool replaceExisting) {
-        {
-            std::string headerMessage = replaceExisting ?
-            "   Beginning full corpus export" : "   Beginning missing records export";
-            Logger::Info("========================================", true);
-            Logger::Info(headerMessage, true);
-            Logger::Info("========================================", true);
+    bool ExportWeekday(
+        const Common::DateTime& exportDate,
+        const std::filesystem::path& corpusPath,
+        const std::filesystem::path& recordsPath,
+        const bool replaceExisting,
+        Client::SimpleCurlWrapper& curlWrapper)
+    {
+        const std::string recordFile = recordsPath.filename().string();
+
+        try {
+            const bool filesRecovered = RecoverInterruptedDayCommit(corpusPath, recordsPath);
+            if (filesRecovered == false) {
+                Logger::Error(
+                    std::format("Existing files could not be safely recovered: {}. Day skipped.", exportDate.ToString_Date()),
+                    true
+                );
+                return false;
+            }
+
+            const bool existingFilesAreComplete = IsCompleteDayOnDisk(corpusPath, recordsPath);
+            if (replaceExisting || existingFilesAreComplete == false) {
+                return ExportFullDay(exportDate, curlWrapper);
+            }
+
+            Logger::Info(
+                std::format("Existing complete day skipped: {}", exportDate.ToString_Date()),
+                true
+            );
+            return true;
         }
+        catch (const std::exception& error) {
+            Logger::Error(std::format("Day export failed for {}: {}", recordFile, error.what()), true);
+        }
+        catch (...) {
+            Logger::Error(std::format("Day export failed for {}: unknown error", recordFile), true);
+        }
+
+        return false;
+    }
+
+} // namespace
+
+    void BeginCorpusExport(bool replaceExisting) {
+        const std::string headerMessage = replaceExisting ?
+            "   Beginning full corpus export" : "   Beginning missing records export";
+        Logger::Info("========================================", true);
+        Logger::Info(headerMessage, true);
+        Logger::Info("========================================", true);
+
         FailedRecordFiles failedRecords(Common::Storage::RECORDS_BASE_PATH / "failed_downloads.json");
+
+        // Progress view state; the renderer reads it on the UI thread, so change it only through UI::Update.
         std::string status{};
         std::string currentDate{};
         std::size_t daysElapsed = 0;
@@ -1424,12 +1579,15 @@ namespace Dukascopy {
             );
         });
         UI::Get().Refresh();
-        // Wrapper running browser instance. Will be sharing this object throughout the full corpus run.
+
+        // One curl session (not the browser worker) shared by every request in this run.
         Client::SimpleCurlWrapper curlWrapper;
+
+        // The instrument description doubles as a connectivity check before any day is touched.
         std::string description{};
         {
-            Client::CurlRequest infoRequest(infoUrl);
-            infoRequest.AddHeader(headers);
+            Client::CurlRequest infoRequest(INSTRUMENT_INFO_URL);
+            infoRequest.AddHeader(BROWSER_HEADERS);
             const std::optional<Common::JsonUtility> spyData = FetchJson(curlWrapper, infoRequest);
             if (spyData) {
                 spyData->TryGet<std::string>("description", description);
@@ -1441,76 +1599,48 @@ namespace Dukascopy {
                 );
             }
         }
-        if (description.empty() == false) {
-            Logger::Info(
-                std::format(
-                    "Description: {}",
-                    description
-                ), true
-            );
-            using namespace Common::Storage;
-            Common::DateTime exportDate = Core::Setup::BEGIN_DATE;
-            for (; exportDate <= Core::Setup::END_DATE; exportDate.NextDay()) {
-                UI::Get().Update([&] {
-                    currentDate = exportDate.ToString_Date();
-                    status = std::format("Processing {}", currentDate);
-                });
 
-                const std::filesystem::path corpusPath = CORPUS_BASE_PATH / (exportDate.ToString_Date() + ".corpus");
-                const std::filesystem::path recordsPath = RECORDS_BASE_PATH / (exportDate.ToString_Date() + ".rec");
-                const std::string recordFile = recordsPath.filename().string();
-
-                if (exportDate.IsWeekday() == false) {
-                    Logger::Warning(
-                        std::format("Weekend skipped: {}", exportDate.ToString_Date()),
-                        true
-                    );
-                }
-                else if (failedRecords.ShouldSkip(recordFile, replaceExisting)) {
-                    UI::Get().Update([&] { status = std::format("Skipping previously failed {}", recordFile); });
-                    Logger::Info(std::format("Previously failed record file skipped: {}", recordFile), true);
-                }
-                else {
-                    bool completed = false;
-                    try {
-                        const bool filesRecovered = RecoverInterruptedDayCommit(corpusPath, recordsPath);
-                        if (filesRecovered == false) {
-                            Logger::Error(
-                                std::format("Existing files could not be safely recovered: {}. Day skipped.", exportDate.ToString_Date()),
-                                true
-                            );
-                        }
-                        else {
-                            const bool existingFilesAreComplete = IsCompleteDayOnDisk(corpusPath, recordsPath);
-                            if (replaceExisting || existingFilesAreComplete == false) {
-                                completed = ExportFullDay(exportDate, curlWrapper);
-                            }
-                            else {
-                                completed = true;
-                                Logger::Info(
-                                    std::format("Existing complete day skipped: {}", exportDate.ToString_Date()),
-                                    true
-                                );
-                            }
-                        }
-                    }
-                    catch (const std::exception& error) {
-                        Logger::Error(std::format("Day export failed for {}: {}", recordFile, error.what()), true);
-                    }
-                    catch (...) {
-                        Logger::Error(std::format("Day export failed for {}: unknown error", recordFile), true);
-                    }
-
-                    // Persist each result immediately. A tracking-file write error stops the run
-                    // instead of continuing with failures that would not survive a restart.
-                    if (completed) failedRecords.ClearFailure(recordFile);
-                    else failedRecords.MarkFailed(recordFile);
-                }
-                UI::Get().Update([&] { ++daysElapsed; });
-            }
-        }
-        else {
+        if (description.empty()) {
             Logger::Error("Description empty. Terminating process.", true);
+            return;
+        }
+
+        Logger::Info(
+            std::format(
+                "Description: {}",
+                description
+            ), true
+        );
+
+        for (Common::DateTime exportDate = Core::Setup::BEGIN_DATE; exportDate <= Core::Setup::END_DATE; exportDate.NextDay()) {
+            UI::Get().Update([&] {
+                currentDate = exportDate.ToString_Date();
+                status = std::format("Processing {}", currentDate);
+            });
+
+            const std::filesystem::path corpusPath = Common::Storage::CORPUS_BASE_PATH / (exportDate.ToString_Date() + ".corpus");
+            const std::filesystem::path recordsPath = Common::Storage::RECORDS_BASE_PATH / (exportDate.ToString_Date() + ".rec");
+            const std::string recordFile = recordsPath.filename().string();
+
+            if (exportDate.IsWeekday() == false) {
+                Logger::Warning(
+                    std::format("Weekend skipped: {}", exportDate.ToString_Date()),
+                    true
+                );
+            }
+            else if (failedRecords.ShouldSkip(recordFile, replaceExisting)) {
+                UI::Get().Update([&] { status = std::format("Skipping previously failed {}", recordFile); });
+                Logger::Info(std::format("Previously failed record file skipped: {}", recordFile), true);
+            }
+            else {
+                const bool completed = ExportWeekday(exportDate, corpusPath, recordsPath, replaceExisting, curlWrapper);
+
+                // Persist each result immediately. A tracking-file write error stops the run
+                // instead of continuing with failures that would not survive a restart.
+                if (completed) failedRecords.ClearFailure(recordFile);
+                else failedRecords.MarkFailed(recordFile);
+            }
+            UI::Get().Update([&] { ++daysElapsed; });
         }
     }
 }

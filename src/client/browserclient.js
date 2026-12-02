@@ -1,12 +1,23 @@
 // browserclient.js
 // This file contains the code for the subprocess used by the Simple Curl Wrapper
 // object to call HTTP requests in a live browser due to AWS challenges.
+//
+// Protocol (one JSON object per line; stdout carries only protocol messages, logs go to stderr):
+//   out: {type:'ready'} once the page has loaded, or {type:'startup_error', error} if the worker fails.
+//   in:  {type:'request', id, url, headers}  ->  out: {type:'response', id, body} or {type:'error', id, error}
+//   in:  {type:'shutdown'}                    ->  out: {type:'stopped'}, then the worker exits.
+// Requests are handled one at a time, in order. The counterpart is SimpleCurlWrapper::BrowserProcess.
 'use strict';
 
 const readline = require('node:readline');
 const { chromium } = require('playwright');
 
+// Requests are issued from this page so the browser sends them from the widget origin (cookies are omitted).
 const WIDGETS_URL = 'https://widgets.dukascopy.com/en/';
+const NAVIGATION_TIMEOUT_MS = 30000;
+// One retry after reloading the page if a navigation interrupts the request.
+const MAX_REQUEST_ATTEMPTS = 2;
+const ERROR_BODY_PREVIEW_CHARS = 300;
 
 function send(message) {
     process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -23,10 +34,14 @@ function isChallengePage(body) {
         normalized.includes('javascript is disabled');
 }
 
+/**
+ * Fetch request.url from inside the page and return the body of a 2xx, non-challenge response.
+ * request.headers is validated by the caller but not forwarded; the fetch always sends only Accept: *\/*.
+ */
 async function executeRequest(page, request) {
     let result;
 
-    for (let attempt = 1; attempt <= 2; ++attempt) {
+    for (let attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; ++attempt) {
         try {
             result = await page.evaluate(async (url) => {
                 const response = await fetch(url, {
@@ -54,7 +69,7 @@ async function executeRequest(page, request) {
                 /Execution context was destroyed|most likely because of a navigation/i
                     .test(error.message);
 
-            if (!navigationInterrupted || attempt === 2) {
+            if (!navigationInterrupted || attempt === MAX_REQUEST_ATTEMPTS) {
                 throw new Error(
                     `Request ${request.url} failed on attempt ${attempt}; ` +
                     `page URL=${page.url()}: ${error.message}`
@@ -68,7 +83,7 @@ async function executeRequest(page, request) {
 
             await page.goto(WIDGETS_URL, {
                 waitUntil: 'domcontentloaded',
-                timeout: 30000
+                timeout: NAVIGATION_TIMEOUT_MS
             });
         }
     }
@@ -82,19 +97,20 @@ async function executeRequest(page, request) {
         `content-type=${result.contentType}; url=${result.url}`
     );
 
-    // Fetching a response does not execute challenge JavaScript.
+    // AWS WAF answers with 202 and a challenge page. 202 is a 2xx status, so it needs its own check,
+    // and fetch() does not run the challenge JavaScript, so it cannot be solved here.
     if (result.status === 202) {
         throw new Error(
             `Received HTTP 202 from ${result.url}. ` +
             `The response may require an AWS WAF challenge to run in the page. ` +
-            `Body preview: ${result.body.slice(0, 300)}`
+            `Body preview: ${result.body.slice(0, ERROR_BODY_PREVIEW_CHARS)}`
         );
     }
 
     if (result.status < 200 || result.status >= 300) {
         throw new Error(
             `HTTP ${result.status} ${result.statusText} from ${result.url}. ` +
-            `Body preview: ${result.body.slice(0, 300)}`
+            `Body preview: ${result.body.slice(0, ERROR_BODY_PREVIEW_CHARS)}`
         );
     }
 
@@ -133,7 +149,7 @@ async function main() {
         // to /en/, which can interrupt a concurrent navigation or page.evaluate.
         await page.goto(WIDGETS_URL, {
             waitUntil: 'domcontentloaded',
-            timeout: 30000
+            timeout: NAVIGATION_TIMEOUT_MS
         });
 
         log(`Browser ready at ${page.url()}`);

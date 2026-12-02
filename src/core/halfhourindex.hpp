@@ -1,10 +1,12 @@
 // halfhourindex.hpp
-// Class and method definitions for all things pertaining to the building and querying of market futures.
+// One persisted FAISS index (magnitude or direction) for one half-hour of the session, plus its
+// window-location metadata and sidecar files.
 
 #pragma once
 
 #include "structures.hpp"
 #include "inputconfig.hpp"
+#include "windowfeatures.hpp"
 
 #include <array>
 #include <cstddef>
@@ -25,8 +27,15 @@ namespace Core {
     class TrainingCorpus;
 
     /**
-     * @brief This class represents a single faiss index structure with abilities for load/store and APIs for ANN queries.
-     * 
+     * @brief Owns one exact FAISS IndexFlatL2 for one half-hour and one feature, with its metadata files.
+     *
+     * On disk a sub-index is four files under storage/indexes and storage/metadata: the FAISS vectors,
+     * one 12-byte WindowLocation per vector (FAISS ID = position), a JSON sidecar that records how the
+     * vectors were built (normalization statistics for magnitude, temporal weighting for direction),
+     * and, for training-pinned builds, a SHA-256 seal tying all of them together.
+     *
+     * Constructing an index whose files exist loads it (read-only callers must check FilesExist first,
+     * because a missing index is created empty and saved again on destruction).
      */
     class HalfHourIndex {
     protected:
@@ -39,14 +48,12 @@ namespace Core {
         bool _hasNormalizationParameters{false};
 
         /**
-         * @brief Number of one-second records in each indexed window.
-         * 
+         * @brief Window layout, temporal weighting, and horizon this index was built for.
          */
         IndexShape Shape;
 
         /**
-         * @brief Length of each FAISS vector (features per record × window length).
-         * 
+         * @brief Length of each FAISS vector: one coordinate per window bucket.
          */
         int _dimension{static_cast<int>(Shape.Dimension())};
 
@@ -81,15 +88,30 @@ namespace Core {
         bool Updated = false;
 
         /**
-         * @brief Parameters describing the standard deviations for this index. Used for normalizing live data.
-         * 
+         * @brief Magnitude statistics per bucket resolution; empty for direction indexes.
+         * The same statistics normalize stored vectors and every later query.
          */
-        NormalizationParameters _normalizationParameters{};
+        MagnitudeNormalization _magnitudeNormalization{};
 
         bool LocationsInterned = false;
 
         // METHODS
+
+        /**
+         * @brief Gives this index a private copy of its locations before they are modified.
+         * Loaded location tables are shared between indexes with identical contents (see LoadMetadata).
+         */
         void DetachLocations();
+
+        /**
+         * @brief Adds windowCount vectors (windowCount × dimension floats) and their consecutive locations.
+         */
+        void AddConsecutiveWindows(
+            std::span<const float> vectors,
+            std::size_t windowCount,
+            const std::filesystem::path& recordFilePath,
+            std::size_t firstRecordIndex
+        );
 
     private:
         // MEMBERS
@@ -147,6 +169,9 @@ namespace Core {
          */
         static std::string GetHalfHourName(std::size_t numOfSeconds);
 
+        /**
+         * @brief Digest of the vectors, locations, and normalization statistics, stored in the .sha256 seal.
+         */
         std::string PayloadIdentity() const;
 
         /**
@@ -221,12 +246,17 @@ namespace Core {
         void LoadNormalizationParameters();
 
         /**
+         * @throws std::invalid_argument Unless the map has valid parameters for exactly the layout's resolutions.
+         */
+        void ValidateMagnitudeNormalization(const MagnitudeNormalization& normalization) const;
+
+        /**
          * @brief Saves normalization struct data to json on disk.
          * 
          */
         void SaveNormalizationParametersToDisk() const;
 
-        /** @brief Reject direction indexes whose stored transform differs from this build. */
+        /** @brief Reject direction indexes whose stored transform or window layout differs from this build. */
         void LoadDirectionConfiguration() const;
 
         /** @brief Persist the direction transform used to construct this index. */
@@ -265,6 +295,11 @@ namespace Core {
             float Distance;
             std::array<char, 8> TradingDayId;
             uint32_t RecordIndex;
+
+            /**
+             * @brief FAISS ID of the matched vector inside the half-hour index that returned it.
+             */
+            std::int64_t VectorId{-1};
         };
 
         /**
@@ -277,18 +312,19 @@ namespace Core {
         // METHODS
 
         /**
-         * @brief Takes in a span of MLRecord structs and adds them to the faiss index and calls method(s) to track metadata.
-         * We are assuming that the caller has already identified which records belong in this
-         * particular time block and are passing them in accordingly.
-         * We are also placing them in as-is, so if the data must be normalized, that must occur before this call.
-         * @param normalizedMLSpan 
-         * @param recFilePath 
-         * @param recordOffset 
+         * @brief Converts every window in a span of historical records into this index's feature and adds it.
+         *
+         * Window i starts at record firstRecordIndex + i of the day in recordFilePath; that location is
+         * stored as the vector's metadata so a match can later be traced to its historical future.
+         *
+         * @param windows Bucket displacements of every window that starts in the span.
+         * @param recordFilePath The day's storage/records/yyyy-mm-dd.rec path (only the date is stored).
+         * @param firstRecordIndex Session second at which the first window starts.
          */
-        virtual void AddVectorsToIndex(
-            const std::span<const Core::MLRecord> &normalizedMLSpan,
-            const std::filesystem::path &recFilePath,
-            const std::size_t recordOffset
+        virtual void AddWindows(
+            const HistoricalWindowDisplacements& windows,
+            const std::filesystem::path& recordFilePath,
+            std::size_t firstRecordIndex
         ) = 0;
 
         /**
@@ -336,18 +372,20 @@ namespace Core {
         );
 
         /**
-        * @brief Sets the normalization parameters associated with this index.
-        *
-        * Used during historical index construction.
-        */
-        void SetNormalizationParameters(const NormalizationParameters& parameters);
+         * @brief Sets the magnitude normalization used for this index. Used during historical index construction.
+         *
+         * @param normalization One entry for each resolution of the window layout, and no others.
+         * @throws std::logic_error If vectors were already added.
+         * @throws std::invalid_argument If the resolutions do not match the layout or a parameter set is invalid.
+         */
+        void SetNormalizationParameters(const MagnitudeNormalization& normalization);
 
         /**
-        * @brief Normalizes a query of exactly this index's input-window length using its parameters.
-        *
-        * Returns a flattened FAISS-compatible vector of shape.Dimension() floats.
-        */
-        std::vector<float> NormalizeQuery(std::span<const MLRecord> records) const;
+         * @brief The stored vector with the given FAISS ID (a view into the index; valid while it lives).
+         *
+         * @throws std::out_of_range If no vector has that ID.
+         */
+        std::span<const float> StoredVector(std::int64_t vectorId) const;
 
         /**
          * @brief Translates the "storage/records/yyyy-mm-dd.rec" path to yyyymmdd array for storing

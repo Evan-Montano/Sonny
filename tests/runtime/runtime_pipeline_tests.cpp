@@ -1,8 +1,8 @@
-#include "../indexfixtures.hpp"
 // runtime_pipeline_tests.cpp
 // Tests for the live pipeline stages: session clock, one-second aggregation, rolling window, historical futures,
 // forecasting, and the prediction experiment that ties them to the indexes.
 
+#include "../indexfixtures.hpp"
 #include "common/datetime.hpp"
 #include "common/jsonutil.hpp"
 #include "core/halfhourmultiindex.hpp"
@@ -647,13 +647,13 @@ protected:
 
             Core::NormalizationAccumulator accumulator{};
             for (const auto& [date, records] : Days) {
-                for (Core::MLRecord record : segmentOf(records)) {
-                    record.MidDelta = std::abs(record.MidDelta);
-                    accumulator.AddRecord(record);
+                for (const Core::MLRecord record : segmentOf(records)) {
+                    accumulator.Add(std::abs(record.MidDelta));
                 }
             }
 
-            index.SetNormalizationParameters(accumulator.GetParameters());
+            const Core::IndexShape shape = Fixtures::Shape(inputWindowSeconds);
+            index.SetNormalizationParameters(Fixtures::SameForEveryResolution(shape, accumulator.GetParameters()));
 
             for (auto day = Days.rbegin(); day != Days.rend(); ++day) {
                 std::vector<Core::MLRecord> records = segmentOf(day->second);
@@ -1100,9 +1100,9 @@ TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
         EXPECT_EQ(results.MagnitudeResults.front().RecordIndex, 17u);
         EXPECT_FLOAT_EQ(results.MagnitudeResults.front().Distance, 0);
         Core::NormalizationAccumulator expected;
-        for (auto b : Core::BucketDisplacements(std::span(records).first(1800 + 299), 5))
-            expected.AddRecord({std::abs(b.MidDelta)});
-        EXPECT_DOUBLE_EQ(index.GetNormalizationParameters().MidDeltaMean, expected.GetParameters().MidDeltaMean);
+        for (const float displacement : Core::RollingBucketDisplacements(std::span(records).first(1800 + 299), 5))
+            expected.Add(std::abs(displacement));
+        EXPECT_DOUBLE_EQ(index.GetNormalizationParameters().at(5).Mean, expected.GetParameters().Mean);
         Runtime::HistoricalRecordStore store(&training);
         EXPECT_THROW(store.Find(Core::HalfHourIndex::ToShortLocationArray(cutoff + ".rec")), std::runtime_error);
     }
@@ -1116,9 +1116,10 @@ TEST_F(PredictionExperimentTests, CutoffPinsStatisticsVectorsAndFutureRecords) {
         for (const auto& file : std::filesystem::recursive_directory_iterator("storage/metadata")) {
             if (!file.path().string().ends_with(".normalization.json"))
                 continue;
-            auto json = Common::JsonUtility::FromFile(file.path());
-            json.Set("mid_delta_mean", 1.0);
-            std::ofstream(file.path()) << json.ToString();
+            nlohmann::json json;
+            std::ifstream(file.path()) >> json;
+            json["resolutions"][0]["mean"] = 1.0;
+            std::ofstream(file.path()) << json.dump();
         }
         EXPECT_THROW(Core::HalfHourMultiIndex(0, Fixtures::Shape(300), &training), std::runtime_error);
     }
@@ -1129,17 +1130,26 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
     const auto date = Days[1].first;
     Core::TrainingCorpus training("2017-02-17", date);
     auto settings = Fixtures::Settings({60,60}, 1);
+    // A mixed-resolution definition runs beside the uniform ones and lengthens the shared history.
+    Core::IndexDefinition mixed = settings.Indexes[0];
+    mixed.Name = "mixed 90s";
+    mixed.Shape.Window = Core::WindowLayout({{60, 6}, {20, 2}, {10, 1}});
+    mixed.Shape.HalfLifeSeconds = 30;
+    mixed.Shape.FutureSeconds = 4;
+    mixed.Horizons = {1, 4};
+    mixed.MatchCaps = {1, 3};
+    settings.Indexes.push_back(mixed);
     auto& variant = settings.Indexes[1];
     variant.Name = "uniform 2s";
-    variant.Shape.BucketSeconds = 2;
+    variant.Shape.Window = Core::WindowLayout::Uniform(60, 2);
     variant.Shape.HalfLifeSeconds = 0;
     variant.Shape.AverageWeight = 1;
     variant.Shape.FutureSeconds = 9;
     variant.Horizons = {3,9};
     variant.MatchCaps = {1,7};
-    variant.Segments = 2;
+    variant.HalfHourSegments = 2;
     for (const auto& index : settings.Active())
-        for (std::size_t segment = 0; segment < index.Segments; ++segment)
+        for (std::size_t segment = 0; segment < index.HalfHourSegments; ++segment)
             training.BuildSegment(index.Shape, segment);
     const auto open = Core::SessionOpen(date).GetTimestampMilliseconds();
     constexpr int seconds = 245;
@@ -1186,11 +1196,32 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
     ASSERT_FALSE(live.empty());
     EXPECT_EQ(live, run(true));
     EXPECT_EQ(live, run(true));
-    bool scored = false, earlierControl = false, unfinished = false, scoredVariant = false;
+    bool scored = false, earlierControl = false, unfinished = false, scoredVariant = false, scoredMixed = false;
     for (const auto& event : live) {
-        if (event["event"] == "configuration") continue;
+        if (event["event"] == "configuration") {
+            ASSERT_EQ(event["active_indexes"].size(), 3u);
+            EXPECT_EQ(event["active_indexes"][2]["window_segments"], mixed.Shape.Window.ToJson());
+            EXPECT_EQ(event["active_indexes"][2]["dimension"], 10 + 10 + 10);
+            continue;
+        }
         auto anchor = event["anchor_ms"].get<std::int64_t>();
         EXPECT_EQ((anchor - open) % 5000, 0);
+        if (event["index"] == mixed.Name) {
+            // The mixed window needs 90 seconds of history before its first forecast.
+            EXPECT_GE(anchor, open + 90000);
+            EXPECT_EQ(event["input_seconds"], 90);
+            EXPECT_EQ(event["window_segments"], mixed.Shape.Window.ToJson());
+            EXPECT_TRUE(event["bucket_seconds"].is_null());
+            if (event["event"] == "evaluation" && anchor == open + 95000) {
+                // Outcomes stay one-second and start at the anchor, not at a 6-second bucket boundary.
+                EXPECT_EQ(event["outcomes"].front()["actual"], records[96].MidDelta);
+                double expected = 0;
+                for (int i = 96; i <= 99; ++i) expected += records[i].MidDelta;
+                EXPECT_EQ(event["outcomes"].back()["actual"], expected);
+                scoredMixed = true;
+            }
+            continue;
+        }
         if (event["event"] == "forecast" && anchor == open + 60000 && event["input_seconds"] == 60)
             earlierControl = true;
         if (event["event"] != "evaluation")
@@ -1218,6 +1249,7 @@ TEST_F(PredictionExperimentTests, ReplayAndWebullProduceIdenticalChronologicalEv
     }
     EXPECT_TRUE(scored);
     EXPECT_TRUE(scoredVariant);
+    EXPECT_TRUE(scoredMixed);
     EXPECT_TRUE(earlierControl);
     EXPECT_TRUE(unfinished);
 }

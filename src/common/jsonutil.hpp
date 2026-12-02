@@ -1,5 +1,6 @@
 // jsonutil.hpp
-// This class represents a single json structure with helper methods to access the data.
+// Wrapper around nlohmann::json that reports lookup and conversion failures as
+// standard exceptions with readable messages.
 
 #pragma once
 
@@ -14,11 +15,15 @@ namespace Common {
 
     /**
      * @brief Utility class for accessing and manipulating a JSON structure.
+     *
+     * Holds its own copy of the JSON value; At() returns copies of nested values,
+     * so modifying a result does not modify the parent.
      */
     class JsonUtility {
     public:
-        // CONSTRUCTORS
+        // CONSTRUCTOR
 
+        /** @brief Construct an empty JSON object. */
         JsonUtility() : JsonData(nlohmann::json::object()) {}
 
         /**
@@ -42,7 +47,7 @@ namespace Common {
         // METHODS
 
         /**
-         * @brief Construct from an existing JSON object.
+         * @brief Construct from an existing JSON value.
          *
          * @param jsonData Existing JSON data.
          *
@@ -82,8 +87,6 @@ namespace Common {
                 );
             }
         }
-
-        // METHODS
 
         /** @brief Test for a key without copying or converting its value (including null). */
         bool Contains(const std::string& key) const { return JsonData.contains(key); }
@@ -133,21 +136,21 @@ namespace Common {
          */
         template<typename T>
         T Get(const std::string& key) const {
-            if (JsonData.contains(key)) {
-                try {
-                    return JsonData.at(key).get<T>();
-                }
-                catch (const nlohmann::json::type_error& e) {
-                    throw std::invalid_argument(
-                        "Type error for key '" + key + "': "
-                        + std::string(e.what())
-                    );
-                }
+            if (JsonData.contains(key) == false) {
+                throw std::out_of_range(
+                    "Key '" + key + "' not found in JSON data."
+                );
             }
 
-            throw std::out_of_range(
-                "Key '" + key + "' not found in JSON data."
-            );
+            try {
+                return JsonData.at(key).get<T>();
+            }
+            catch (const nlohmann::json::type_error& e) {
+                throw std::invalid_argument(
+                    "Type error for key '" + key + "': "
+                    + std::string(e.what())
+                );
+            }
         }
 
         /**
@@ -180,7 +183,7 @@ namespace Common {
          * @param out Output variable to receive the value.
          *
          * @return true if the key exists and the value can be converted to T,
-         *         otherwise false.
+         *         otherwise false (out is left unchanged).
          */
         template<typename T>
         bool TryGet(const std::string& key, T& out) const {
@@ -243,12 +246,12 @@ namespace Common {
         }
 
         /**
-        * @brief Remove a value associated with a key.
-        *
-        * @param key JSON key.
-        * @return true if the key was removed.
-        * @return false if the key did not exist.
-        */
+         * @brief Remove a value associated with a key.
+         *
+         * @param key JSON key.
+         * @return true if the key was removed.
+         * @return false if the key did not exist.
+         */
         bool Erase(const std::string& key) {
             if (JsonData.contains(key) == false) {
                 return false;
@@ -259,7 +262,7 @@ namespace Common {
         }
 
         /**
-         * @brief Serialize the JSON data to a string.
+         * @brief Serialize the JSON data to a compact (unindented) string.
          *
          * @return JSON data represented as a string.
          */
@@ -268,14 +271,18 @@ namespace Common {
         }
 
     private:
-
         // MEMBERS
 
         /**
          * @brief Tag type used to construct JsonUtility from existing JSON data.
+         *
+         * A plain constructor taking nlohmann::json would make calls such as
+         * JsonUtility("{}") ambiguous with the parsing std::string constructor,
+         * since a string literal converts to either type.
          */
         struct JsonTag {};
 
+        /** @brief The wrapped JSON value; may be any JSON type, not only an object. */
         nlohmann::json JsonData;
 
         // CONSTRUCTOR
@@ -288,7 +295,6 @@ namespace Common {
          */
         JsonUtility(const nlohmann::json& jsonData, JsonTag)
             : JsonData(jsonData) {}
-
     };
 
 }

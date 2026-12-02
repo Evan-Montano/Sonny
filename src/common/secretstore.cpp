@@ -27,6 +27,50 @@ namespace Common {
         std::string EnvironmentName(SecretEnvironment environment) {
             return environment == SecretEnvironment::Live ? "live" : "sandbox";
         }
+
+        bool ContainsCaseInsensitive(const std::string& text, const std::string& lowercaseNeedle) {
+            std::string lowercaseText = text;
+            for (char& c : lowercaseText) c = static_cast<char>(g_ascii_tolower(c));
+            return lowercaseText.find(lowercaseNeedle) != std::string::npos;
+        }
+
+        bool IsLockedError(const GError& error, const std::string& message) {
+            return (error.domain == SECRET_ERROR && error.code == SECRET_ERROR_IS_LOCKED) ||
+                ContainsCaseInsensitive(message, "locked");
+        }
+
+        // No keyring daemon on the session bus, or the connection to it dropped.
+        bool IsServiceUnavailableError(const GError& error, const std::string& message) {
+            const bool dbusUnavailable = error.domain == G_DBUS_ERROR &&
+                (error.code == G_DBUS_ERROR_SERVICE_UNKNOWN ||
+                 error.code == G_DBUS_ERROR_NAME_HAS_NO_OWNER ||
+                 error.code == G_DBUS_ERROR_NO_REPLY);
+            const bool connectionLost = error.domain == G_IO_ERROR &&
+                (error.code == G_IO_ERROR_NOT_CONNECTED ||
+                 error.code == G_IO_ERROR_CONNECTION_CLOSED);
+            return dbusUnavailable || connectionLost ||
+                ContainsCaseInsensitive(message, "not available") ||
+                ContainsCaseInsensitive(message, "no such interface");
+        }
+
+        // Message text is a fallback for backends that report these conditions without the expected error codes.
+        SecretError ClassifyLookupError(const GError& error) {
+            const std::string message = error.message != nullptr ? error.message : "Secret Service lookup failed";
+            if (IsLockedError(error, message)) return SecretError::Locked;
+            if (IsServiceUnavailableError(error, message)) return SecretError::ServiceUnavailable;
+            return SecretError::LookupFailed;
+        }
+
+        std::string DescribeLookupError(const SecretError error) {
+            switch (error) {
+                case SecretError::Locked:
+                    return "Secret Service is locked. Unlock the desktop keyring and retry.";
+                case SecretError::ServiceUnavailable:
+                    return "Secret Service is unavailable. Start a compatible desktop keyring and retry.";
+                default:
+                    return "Secret Service lookup failed.";
+            }
+        }
     }
 
     SecretResult SecretStore::GetWebullSecret(SecretEnvironment environment, std::string_view name) {
@@ -45,28 +89,8 @@ namespace Common {
         );
 
         if (error != nullptr) {
-            const std::string message = error->message != nullptr ? error->message : "Secret Service lookup failed";
-            const std::string lower = [&] {
-                std::string copy = message;
-                for (char& c : copy) c = static_cast<char>(g_ascii_tolower(c));
-                return copy;
-            }();
-            const bool locked = (error->domain == SECRET_ERROR && error->code == SECRET_ERROR_IS_LOCKED) ||
-                lower.find("locked") != std::string::npos;
-            const bool service_unavailable =
-                (error->domain == G_DBUS_ERROR &&
-                    (error->code == G_DBUS_ERROR_SERVICE_UNKNOWN || error->code == G_DBUS_ERROR_NAME_HAS_NO_OWNER ||
-                     error->code == G_DBUS_ERROR_NO_REPLY)) ||
-                (error->domain == G_IO_ERROR &&
-                    (error->code == G_IO_ERROR_NOT_CONNECTED || error->code == G_IO_ERROR_CONNECTION_CLOSED)) ||
-                lower.find("not available") != std::string::npos || lower.find("no such interface") != std::string::npos;
-            result.Error = locked ? SecretError::Locked :
-                (service_unavailable ? SecretError::ServiceUnavailable : SecretError::LookupFailed);
-            result.Detail = result.Error == SecretError::Locked
-                ? "Secret Service is locked. Unlock the desktop keyring and retry."
-                : (result.Error == SecretError::ServiceUnavailable
-                    ? "Secret Service is unavailable. Start a compatible desktop keyring and retry."
-                    : "Secret Service lookup failed.");
+            result.Error = ClassifyLookupError(*error);
+            result.Detail = DescribeLookupError(result.Error);
             g_error_free(error);
             if (secret != nullptr) secret_password_free(secret);
             return result;
@@ -81,6 +105,7 @@ namespace Common {
 
         result.Value.assign(secret);
         result.HasValue = true;
+        // secret_password_free wipes the buffer before releasing it.
         secret_password_free(secret);
         return result;
     }

@@ -1,3 +1,6 @@
+// failedrecordfiles_tests.cpp
+// Tests for the persistent list of trading days whose downloads failed.
+
 #include "dukascopy/failedrecordfiles.hpp"
 
 #include <gtest/gtest.h>

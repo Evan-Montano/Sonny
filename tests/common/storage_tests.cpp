@@ -1,3 +1,6 @@
+// storage_tests.cpp
+// Tests for the Storage filesystem helpers and the Settings singleton.
+
 #include "common/storage.hpp"
 
 #include <gtest/gtest.h>
@@ -18,23 +21,26 @@ namespace {
      * @brief Applies temporary filesystem permissions and restores them on scope exit.
      */
     class ScopedPermissions {
-        // MEMBERS
-
-        std::filesystem::path Path;
-        std::filesystem::perms Original;
     public:
         // CONSTRUCTOR
 
         ScopedPermissions(const std::filesystem::path& path, std::filesystem::perms permissions)
-            : Path(path), Original(std::filesystem::status(path).permissions()) {
+            : Path(path), OriginalPermissions(std::filesystem::status(path).permissions()) {
             std::filesystem::permissions(path, permissions);
         }
+
         // DESTRUCTOR
 
         ~ScopedPermissions() {
             std::error_code ignored;
-            std::filesystem::permissions(Path, Original, ignored);
+            std::filesystem::permissions(Path, OriginalPermissions, ignored);
         }
+
+    private:
+        // MEMBERS
+
+        std::filesystem::path Path;
+        std::filesystem::perms OriginalPermissions;
     };
 
     /**
@@ -44,21 +50,21 @@ namespace {
     protected:
         // MEMBERS
 
-        std::filesystem::path Previous;
-        std::filesystem::path Directory;
+        std::filesystem::path OriginalWorkingDirectory;
+        std::filesystem::path TestDirectory;
 
         // METHODS
 
         void SetUp() override {
-            Previous = std::filesystem::current_path();
-            Directory = std::filesystem::temp_directory_path() /
+            OriginalWorkingDirectory = std::filesystem::current_path();
+            TestDirectory = std::filesystem::temp_directory_path() /
                 ("sonny_storage_tests_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-            std::filesystem::create_directories(Directory);
-            std::filesystem::current_path(Directory);
+            std::filesystem::create_directories(TestDirectory);
+            std::filesystem::current_path(TestDirectory);
         }
         void TearDown() override {
-            std::filesystem::current_path(Previous);
-            std::filesystem::remove_all(Directory);
+            std::filesystem::current_path(OriginalWorkingDirectory);
+            std::filesystem::remove_all(TestDirectory);
         }
     };
 }
@@ -228,7 +234,7 @@ TEST_F(StorageTests, AtomicStagingDescriptorsAreCloseOnExec) {
         for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
             std::error_code error;
             const auto target = std::filesystem::read_symlink(entry.path(), error);
-            if (error || target.parent_path() != Directory) continue;
+            if (error || target.parent_path() != TestDirectory) continue;
             const int flags = ::fcntl(std::stoi(entry.path().filename().string()), F_GETFD);
             if (flags < 0) continue; // The writer closed it while it was being inspected.
             observed = true;
@@ -246,16 +252,16 @@ TEST_F(StorageTests, AtomicStagingDescriptorsAreCloseOnExec) {
 TEST_F(StorageTests, SettingsRoundTripSignedMillisecondsWithoutPrecisionLoss) {
     auto& settings = Storage::Settings::Get();
     settings.Reset();
-    settings.START_DATE = Common::DateTime::FromTimestampMilliseconds(1234, Common::TimeZone::UTC);
-    settings.END_DATE = Common::DateTime::FromTimestampMilliseconds(-1, Common::TimeZone::UTC);
-    const auto start = settings.START_DATE;
-    const auto end = settings.END_DATE;
+    settings.StartDate = Common::DateTime::FromTimestampMilliseconds(1234, Common::TimeZone::UTC);
+    settings.EndDate = Common::DateTime::FromTimestampMilliseconds(-1, Common::TimeZone::UTC);
+    const auto start = settings.StartDate;
+    const auto end = settings.EndDate;
     settings.Save();
-    settings.START_DATE.SetTimestamp(0);
-    settings.END_DATE.SetTimestamp(0);
+    settings.StartDate.SetTimestamp(0);
+    settings.EndDate.SetTimestamp(0);
     settings.Reload();
-    EXPECT_TRUE(settings.START_DATE.Equal(start));
-    EXPECT_TRUE(settings.END_DATE.Equal(end));
+    EXPECT_TRUE(settings.StartDate.Equal(start));
+    EXPECT_TRUE(settings.EndDate.Equal(end));
     const auto json = Common::JsonUtility::FromFile("storage/settings/sonny_settings.json");
     EXPECT_EQ(json.Get<std::int64_t>("START_DATE_MS"), 1234);
     EXPECT_EQ(json.Get<std::int64_t>("END_DATE_MS"), -1);
@@ -266,8 +272,8 @@ TEST_F(StorageTests, LegacySecondsSettingsRemainReadableAndAreMigratedOnSave) {
     Storage::WriteFile("storage/settings/sonny_settings.json", R"({"START_DATE":1,"END_DATE":-1,"input":20})");
     auto& settings = Storage::Settings::Get();
     settings.Reload();
-    EXPECT_EQ(settings.START_DATE.GetTimestampMilliseconds(), 1000);
-    EXPECT_EQ(settings.END_DATE.GetTimestampMilliseconds(), -1000);
+    EXPECT_EQ(settings.StartDate.GetTimestampMilliseconds(), 1000);
+    EXPECT_EQ(settings.EndDate.GetTimestampMilliseconds(), -1000);
     settings.Save();
     const auto json = Common::JsonUtility::FromFile("storage/settings/sonny_settings.json");
     EXPECT_EQ(json.Get<std::int64_t>("START_DATE_MS"), 1000);

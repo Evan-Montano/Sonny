@@ -1,81 +1,61 @@
 // transformer.hpp
-// Contains method definitions for things pertaining to data manipulation or normalization in bulk.
+// Normalization statistics and conversion of live Webull quotes into one-second records.
+// Window vector construction lives in windowfeatures.hpp.
 
 #pragma once
 
 #include "client/webullstream.hpp"
 #include "structures.hpp"
 
-#include <span>
-#include <vector>
+#include <cstdint>
+#include <optional>
 
 namespace Core {
 
-
-    std::vector<MLRecord> BucketDisplacements(std::span<const MLRecord> records, std::size_t width);
-
     /**
-     * @brief Accumulates statistics across multiple MLRecord collections.
+     * @brief Accumulates population statistics for one feature without retaining the samples.
      *
-     * Uses Welford's online algorithm to calculate population statistics
-     * without storing the original records.
+     * Uses Welford's online algorithm, so statistics can be gathered across millions of historical
+     * buckets in a single pass. Values must be added in a fixed order for reproducible results.
      */
     class NormalizationAccumulator {
-    private:
-        // MEMBERS
-        
-        /**
-         * @brief Accumulates a running mean and population variance without retaining samples.
-         */
-        struct RunningStatistics {
-            // MEMBERS
-
-            std::uint64_t Count{};
-            double Mean{};
-            double SumSquaredDifferences{};
-
-            // METHODS
-
-            void Add(double value);
-            double PopulationStdDev() const;
-        };
-
-        RunningStatistics MidDelta{};
-
     public:
         // METHODS
 
-        void AddRecord(const MLRecord& record);
+        /**
+         * @throws std::invalid_argument If the value is not finite.
+         */
+        void Add(double value);
 
-        void AddRecords(std::span<const MLRecord> records);
-
+        /**
+         * @throws std::runtime_error If no values were added.
+         */
         NormalizationParameters GetParameters() const;
+
+    private:
+        // MEMBERS
+
+        std::uint64_t _count{};
+        double _mean{};
+
+        /**
+         * @brief Sum of squared differences from the running mean (Welford's M2).
+         */
+        double _sumSquaredDifferences{};
     };
 
     /**
      * @brief Validates a set of normalization parameters.
      *
-     * @throws std::invalid_argument If the parameters are invalid.
+     * @throws std::invalid_argument If the sample count is zero, a value is not finite, or the standard deviation is negative.
      */
     void ValidateNormalizationParameters(const NormalizationParameters& parameters);
 
     /**
-     * @brief Normalizes records in place using supplied parameters.
+     * @brief Converts two consecutive Webull quotes into the midpoint change between them.
      *
-     * Only the MidDelta feature is normalized.
-     */
-    void NormalizeRecordsVector(std::span<MLRecord> records, const NormalizationParameters& parameters);
-
-    /**
-     * @brief Normalizes records and flattens them into a FAISS-compatible vector.
-     *
-     * Each record contributes its normalized MidDelta in input order.
-     */
-    std::vector<float> NormalizeRecordsToVector(std::span<const MLRecord> records, const NormalizationParameters& parameters);
-
-    /**
-     * @brief Takes in two quotes from the Webull stream and aggregates them into an MLRecord.
+     * @return nullopt when either quote lacks a best bid or ask, or the change is not finite.
      */
     std::optional<MLRecord> WebullQuoteToMLRecord(const Client::WebullQuote& previousQuote, const Client::WebullQuote& currentQuote);
-    
+
 }

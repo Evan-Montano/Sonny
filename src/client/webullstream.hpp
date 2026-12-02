@@ -5,11 +5,13 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <mutex>
+#include <cstdint>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
-#include <functional>
+#include <vector>
 
 namespace Client {
 
@@ -32,9 +34,19 @@ namespace Client {
         std::string Symbol;
         std::string InstrumentId;
 
+        /**
+         * @brief Quote time in Unix epoch milliseconds, as reported by Webull.
+         */
         std::int64_t TimestampMs{};
+
+        /**
+         * @brief Trading session label reported by Webull (for example "RTH"). Passed through unvalidated.
+         */
         std::string Session;
 
+        /**
+         * @brief Order-book levels in the order Webull sent them. Either side may be empty.
+         */
         std::vector<WebullPriceLevel> Asks;
         std::vector<WebullPriceLevel> Bids;
     };
@@ -42,28 +54,60 @@ namespace Client {
 
     /**
      * @brief Enum class to identify if we are running within a sandbox, or the user's real webull trading account.
-     * 
      */
     enum class WebullEnvironment { Live, Sandbox };
 
     /**
-     * @brief Contains configuration info for the TCP connection.
-     * 
+     * @brief Endpoints and credential scope for one Webull environment.
      */
     struct WebullEnvironmentConfig {
         // MEMBERS
 
         WebullEnvironment Environment;
+
+        /**
+         * @brief Label used in log messages.
+         */
         const char* Name;
+
+        /**
+         * @brief Host for the signed HTTP subscribe and unsubscribe requests.
+         */
         const char* ApiHost;
+
+        /**
+         * @brief Host of the MQTT broker that delivers quotes.
+         */
         const char* MqttHost;
+
+        /**
+         * @brief Secret Service scope the credentials for this environment are stored under.
+         */
         const char* SecretEnvironment;
     };
 
+    /**
+     * @brief Return the fixed endpoints for an environment. The result refers to static storage.
+     */
     const WebullEnvironmentConfig& GetWebullEnvironmentConfig(WebullEnvironment environment);
 
+    /**
+     * @brief Build the compact JSON body that subscribes (or unsubscribes) the given MQTT session to SPY quotes.
+     *
+     * @param session_id MQTT client ID of the connection that should receive the quotes.
+     */
     std::string BuildWebullSubscriptionBody(const std::string& session_id);
 
+    /**
+     * @brief Compute the x-signature header value for a Webull OpenAPI request (HMAC-SHA1, signature version 1.0).
+     *
+     * @param path Request path, without host or query string.
+     * @param body Exact request body bytes that will be sent.
+     * @param timestamp Value sent in x-timestamp.
+     * @param nonce Value sent in x-signature-nonce.
+     * @param query_parameters Query string parameters, which are also signed.
+     * @return Base64 signature, or an empty string if hashing failed.
+     */
     std::string GenerateWebullSignature(const std::string& path, const std::string& body,
                                         const std::string& app_key, const std::string& app_secret,
                                         const std::string& host, const std::string& timestamp,
@@ -72,7 +116,6 @@ namespace Client {
 
     /**
      * @brief Subscription HTTP Request status types.
-     * 
      */
     enum class SubscriptionResultKind { Success, AuthenticationFailure, PermissionFailure, InvalidRequest, TransportFailure, ServerFailure };
 
@@ -83,20 +126,30 @@ namespace Client {
         // MEMBERS
 
         SubscriptionResultKind Kind = SubscriptionResultKind::TransportFailure;
+
+        /**
+         * @brief HTTP status, or 0 if no response was received.
+         */
         long HttpStatus = 0;
+
+        /**
+         * @brief Log-safe description of the failure; empty on success. Never contains raw response bodies or secrets.
+         */
         std::string Diagnostic;
+
         // OPERATORS
 
         explicit operator bool() const noexcept { return Kind == SubscriptionResultKind::Success; }
     };
 
-    /**
-     * @brief App credentials loaded from Secret Service; wiped from memory on destruction.
-     */
+    // Defined in webullstream.cpp so credential handling stays private to the streaming implementation.
     struct WebullCredentials;
 
     /**
      * @brief Manages one Webull market-data stream and its worker lifetime.
+     *
+     * Public methods are called from the owner's (UI) thread. Run() executes on Worker, and the quote callback
+     * executes on the MQTT library's callback thread.
      */
     class WebullStreamingClient {
     public:
@@ -152,9 +205,10 @@ namespace Client {
         bool IsRunning() const;
 
         /**
-         * @brief Set the Quote Stream Callback.
-         * 
-         * @param callback 
+         * @brief Set the function that receives every successfully decoded quote.
+         * Must be called before Start(): the callback is read on the MQTT callback thread without locking.
+         *
+         * @param callback Receives each quote by value; invoked on the MQTT callback thread, so it should return quickly.
          */
         void SetQuoteStreamCallback(const std::function<void(WebullQuote)> &callback);
 
@@ -201,14 +255,15 @@ namespace Client {
         // MEMBERS
 
         /**
-         * @brief Protects worker lifecycle state shared with UI calls.
+         * @brief Protects StopRequestedFlag and Running, which the UI thread and the worker both access.
+         * Start() and RequestStop() also inspect Worker under it; Stop() joins Worker without it.
          */
         mutable std::mutex Mutex;
 
         /**
-         * @brief Interrupts reconnect waits when shutdown is requested.
+         * @brief Notified when StopRequestedFlag is set, interrupting reconnect and connection-poll waits.
          */
-        std::condition_variable Cv;
+        std::condition_variable StopCondition;
 
         /**
          * @brief Owns the connection and callback lifecycle.
@@ -226,8 +281,7 @@ namespace Client {
         bool Running = false;
 
         /**
-         * @brief Callback function we forward incoming quote messages to.
-         * The first string is the topic, while the second string is the message itself.
+         * @brief Receives each decoded quote. Set before Start(); read on the MQTT callback thread.
          */
         std::function<void(WebullQuote)> QuoteStreamCallback = nullptr;
     };

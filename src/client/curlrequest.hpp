@@ -4,12 +4,17 @@
 #pragma once
 
 #include <chrono>
-#include <string>
-#include <unordered_map>
 #include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace Client {
 
+    /**
+     * @brief Outcome of SimpleCurlWrapper::ExecuteHttpRequest. Any transport failure maps to UNKNOWN;
+     * the HTTP status and error text are available on the request through GetResponseCode() and GetErrorMessage().
+     */
     enum class CurlRequestEnum {
         SUCCESS,
         UNKNOWN
@@ -20,6 +25,7 @@ namespace Client {
 
     /**
      * @brief Owns an HTTP request, its response, and callbacks used by the curl clients.
+     * A request is not thread-safe; it must only be executed by one wrapper call at a time.
      */
     class CurlRequest {
     public:
@@ -38,11 +44,28 @@ namespace Client {
         void AddParam(const ParamMap &kvp);
         void RemoveParam(const std::string &key);
         void ClearParams();
+
+        /**
+         * @brief Clear headers, query parameters, callback, body, and timeouts. The base URI is kept.
+         */
         void Reset();
+
+        /**
+         * @brief Set the function that receives the complete response body after a successful request.
+         * Without a callback the curl path falls back to libcurl's default writer (stdout) and the
+         * browser path discards the body.
+         */
         void SetCallback(const std::function<void(std::string)> &cb);
         void RemoveCallback();
         void InvokeCallback(const std::string &data);
         void ReassignUri(const std::string &uri);
+
+        /**
+         * @brief Build the base URI followed by "?key=value&..." for every query parameter.
+         * Parameters are appended as given, without URL encoding, in unspecified (hash map) order.
+         *
+         * @return Reference to the rebuilt URI, valid until the next call or the next change to the URI or parameters.
+         */
         std::string& GetFormattedUri();
         const HeaderMap& GetHeaders() const;
 
@@ -74,10 +97,16 @@ namespace Client {
         long GetResponseCode() const;
         const std::string& GetErrorMessage() const;
 
+        /**
+         * @brief Buffer one chunk of the response body. Called by the wrapper as data arrives.
+         */
         void AppendResponse(std::string_view chunk) {
             this->_response += chunk;
         }
 
+        /**
+         * @brief Hand the buffered response to the callback, then discard (and wipe, if sensitive) the buffer.
+         */
         void FinishResponse() {
             if (this->CallbackSet && this->Callback) {
                 this->InvokeCallback(this->_response);
@@ -94,7 +123,15 @@ namespace Client {
         static void WipeString(std::string &value);
 
         // MEMBERS
+
+        /**
+         * @brief When true, the wrapper calls Reset() after executing the request, success or failure.
+         */
         bool ClearSettingsAfterUse = false;
+
+        /**
+         * @brief True while a callback is registered. The wrapper only buffers the response body when set.
+         */
         bool CallbackSet = false;
 
         /**
@@ -109,7 +146,16 @@ namespace Client {
 
         // MEMBERS
         std::string Uri;
+
+        /**
+         * @brief Storage for the last GetFormattedUri() result so it can be returned by reference.
+         * Cleared whenever the URI or parameters change so a stale value is never left behind.
+         */
         std::string FormattedUri;
+
+        /**
+         * @brief Response bytes received so far for the request in flight.
+         */
         std::string _response;
         std::string Body;
         HeaderMap HeaderDictionary;

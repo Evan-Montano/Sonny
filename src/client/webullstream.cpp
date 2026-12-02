@@ -15,19 +15,18 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
-#include <charconv>
-#include <cmath>
-#include <optional>
-#include <utility>
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <format>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <random>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Client {
@@ -43,10 +42,15 @@ namespace Client {
         constexpr const char* SubscribePath = "/market-data/streaming/subscribe";
         constexpr const char* UnsubscribePath = "/market-data/streaming/unsubscribe";
 
+        // Connected with the ssl:// scheme: Webull's broker speaks TLS on this port, which is normally plaintext MQTT.
         constexpr int MqttPort = 1883;
 
         // Webull authenticates the MQTT connection by App Key; the password is not checked.
         constexpr const char* MqttPassword = "sonny";
+
+        // Sent as headers and also part of the signed string, so both uses must read these constants.
+        constexpr const char* SignatureAlgorithm = "HMAC-SHA1";
+        constexpr const char* SignatureVersion = "1.0";
 
         constexpr std::chrono::seconds MqttKeepAlive{30};
         constexpr std::chrono::seconds ConnectionPollInterval{1};
@@ -55,7 +59,7 @@ namespace Client {
         constexpr std::chrono::seconds HttpTimeout{15};
         constexpr std::chrono::seconds HttpConnectTimeout{8};
 
-        constexpr std::size_t MaxDiagnosticLength = 240;
+        constexpr std::size_t MaxDiagnosticChars = 240;
 
         /* ========================================================================================================== */
 
@@ -80,7 +84,11 @@ namespace Client {
 
             // DESTRUCTOR
 
-            ~CleanseOnExit() { for (std::string* value : Values) Cleanse(*value); }
+            ~CleanseOnExit() {
+                for (std::string* value : Values) {
+                    Cleanse(*value);
+                }
+            }
 
         private:
             // MEMBERS
@@ -88,104 +96,95 @@ namespace Client {
             std::vector<std::string*> Values;
         };
 
+        /**
+         * @brief Parse the whole of input as a number. Returns nullopt for empty input or trailing characters.
+         * For floating-point types "inf" and "nan" are accepted, so callers must check std::isfinite.
+         */
         template <typename T>
         std::optional<T> ParseNumber(std::string_view input) {
-            std::optional<T> result;
-
-            if (input.empty() == false) {
-                T value{};
-
-                const auto [ptr, ec] = std::from_chars(
-                    input.data(),
-                    input.data() + input.size(),
-                    value
-                );
-
-                if (ec == std::errc{} && ptr == input.data() + input.size())
-                    result = value;
+            if (input.empty()) {
+                return std::nullopt;
             }
 
-            return result;
+            T value{};
+            const char* const end = input.data() + input.size();
+            const auto [ptr, ec] = std::from_chars(input.data(), end, value);
+
+            const bool consumedAll = ec == std::errc{} && ptr == end;
+            if (consumedAll == false) {
+                return std::nullopt;
+            }
+            return value;
         }
 
+        /**
+         * @brief Convert one protobuf order-book level. Webull sends price and size as decimal strings.
+         *
+         * @return nullopt unless price is finite and positive and size is finite and non-negative.
+         */
         std::optional<WebullPriceLevel> ParsePriceLevel(const webull::marketdata::AskBid& level) {
-            std::optional<WebullPriceLevel> result;
-
-            std::optional<double> price = ParseNumber<double>(level.price());
-            std::optional<double> size = ParseNumber<double>(level.size());
-
-            bool valid = price.has_value() != false &&
-                        size.has_value() != false;
-
-            if (valid) {
-                valid = std::isfinite(*price) != false &&
-                        std::isfinite(*size) != false &&
-                        *price > 0.0 &&
-                        *size >= 0.0;
+            const std::optional<double> price = ParseNumber<double>(level.price());
+            const std::optional<double> size = ParseNumber<double>(level.size());
+            if (price.has_value() == false || size.has_value() == false) {
+                return std::nullopt;
             }
 
-            if (valid) {
-                result = WebullPriceLevel{
-                    .Price = *price,
-                    .Size = *size
-                };
+            const bool priceValid = std::isfinite(*price) && *price > 0.0;
+            const bool sizeValid = std::isfinite(*size) && *size >= 0.0;
+            if (priceValid == false || sizeValid == false) {
+                return std::nullopt;
             }
 
-            return result;
+            return WebullPriceLevel{
+                .Price = *price,
+                .Size = *size
+            };
         }
 
+        /**
+         * @brief Decode a binary protobuf Quote message from the MQTT "quote" topic.
+         *
+         * @return nullopt if the payload does not parse, lacks symbol, instrument ID, or a positive timestamp,
+         * or contains any invalid price level. One bad level rejects the whole quote rather than yielding a partial book.
+         */
         std::optional<WebullQuote> ParseWebullQuote(const std::string& payload) {
-            std::optional<WebullQuote> result;
-
             webull::marketdata::Quote message;
+            if (payload.empty() || message.ParseFromString(payload) == false || message.has_basic() == false) {
+                return std::nullopt;
+            }
 
-            bool valid = payload.empty() == false;
+            const webull::marketdata::Basic& basic = message.basic();
+            const std::optional<std::int64_t> timestampMs = ParseNumber<std::int64_t>(basic.timestamp());
 
-            if (valid) valid = message.ParseFromString(payload);
-
-            if (valid) valid = message.has_basic();
+            const bool hasIdentity = basic.symbol().empty() == false && basic.instrument_id().empty() == false;
+            const bool hasValidTimestamp = timestampMs.has_value() && *timestampMs > 0;
+            if (hasIdentity == false || hasValidTimestamp == false) {
+                return std::nullopt;
+            }
 
             WebullQuote quote{};
+            quote.Symbol = basic.symbol();
+            quote.InstrumentId = basic.instrument_id();
+            quote.TimestampMs = *timestampMs;
+            quote.Session = basic.session();
 
-            if (valid) {
-                const ::webull::marketdata::Basic& basic = message.basic();
-
-                std::optional<long> timestamp = ParseNumber<std::int64_t>(basic.timestamp());
-
-                valid = basic.symbol().empty() == false &&
-                        basic.instrument_id().empty() == false &&
-                        timestamp.has_value() != false &&
-                        *timestamp > 0;
-
-                if (valid) {
-                    quote.Symbol = basic.symbol();
-                    quote.InstrumentId = basic.instrument_id();
-                    quote.TimestampMs = *timestamp;
-                    quote.Session = basic.session();
+            for (const webull::marketdata::AskBid& ask : message.asks()) {
+                const std::optional<WebullPriceLevel> level = ParsePriceLevel(ask);
+                if (level.has_value() == false) {
+                    return std::nullopt;
                 }
+                quote.Asks.push_back(*level);
             }
 
-            if (valid) {
-                for (const webull::marketdata::AskBid& ask : message.asks()) {
-                    std::optional<WebullPriceLevel> level = ParsePriceLevel(ask);
-
-                    if (level.has_value() != false) quote.Asks.push_back(*level);
-                    else valid = false;
+            for (const webull::marketdata::AskBid& bid : message.bids()) {
+                const std::optional<WebullPriceLevel> level = ParsePriceLevel(bid);
+                if (level.has_value() == false) {
+                    return std::nullopt;
                 }
+                quote.Bids.push_back(*level);
             }
 
-            if (valid) {
-                for (const webull::marketdata::AskBid& bid : message.bids()) {
-                    std::optional<WebullPriceLevel> level = ParsePriceLevel(bid);
-
-                    if (level.has_value() != false) quote.Bids.push_back(*level);
-                    else valid = false;
-                }
-            }
-
-            if (valid) result = std::move(quote);
-
-            return result;
+            return quote;
         }
 
     }
@@ -200,6 +199,10 @@ namespace Client {
 
         std::string AppKey;
         std::string AppSecret;
+
+        /**
+         * @brief Optional; empty when no token has been provisioned.
+         */
         std::string AccessToken;
 
         // DESTRUCTOR
@@ -219,17 +222,25 @@ namespace Client {
 
         /* ========================================================================================================== */
 
+        /**
+         * @brief Current time as "YYYY-MM-DDTHH:MM:SSZ", the format Webull expects in x-timestamp.
+         */
         std::string UtcTimestamp() {
             return Common::DateTime::GetCurrentDateTime(Common::TimeZone::UTC).ToString_UTC();
         }
 
         /* ========================================================================================================== */
 
-        std::string NewId() {
-            static constexpr char hex[] = "0123456789abcdef";
-            std::random_device rd;
+        /**
+         * @brief 32 random lowercase hex characters (128 bits). Used for MQTT client IDs, signature nonces, and request IDs.
+         */
+        std::string NewRandomHexId() {
+            static constexpr char hexDigits[] = "0123456789abcdef";
+            std::random_device randomDevice;
             std::string id(32, '0');
-            for (char& c : id) c = hex[rd() & 0xf];
+            for (char& c : id) {
+                c = hexDigits[randomDevice() & 0xf];
+            }
             return id;
         }
 
@@ -237,7 +248,9 @@ namespace Client {
 
         std::string HexUpper(const unsigned char* bytes, unsigned length) {
             std::string hex;
-            for (unsigned i = 0; i < length; ++i) hex += std::format("{:02X}", bytes[i]);
+            for (unsigned i = 0; i < length; ++i) {
+                hex += std::format("{:02X}", bytes[i]);
+            }
             return hex;
         }
 
@@ -252,9 +265,13 @@ namespace Client {
             return std::ranges::any_of(needles, [text](std::string_view needle) { return text.find(needle) != std::string_view::npos; });
         }
 
+        /**
+         * @brief Replace every occurrence of secret in text with a placeholder.
+         */
         void Redact(std::string& text, const std::string& secret) {
             if (secret.empty()) return;
             static constexpr std::string_view Placeholder = "[redacted]";
+            // Resume the search after the inserted placeholder so it is never searched again.
             for (std::size_t position = text.find(secret); position != std::string::npos;
                  position = text.find(secret, position + Placeholder.size())) {
                 text.replace(position, secret.size(), Placeholder);
@@ -274,6 +291,8 @@ namespace Client {
             try {
                 const Common::JsonUtility json(response);
 
+                // Only numeric or boolean codes are kept; a string code could carry arbitrary text.
+                // When both keys are present, "error_code" wins.
                 std::string code;
                 for (const char* key : {"code", "error_code"}) {
                     if (json.Contains(key)) {
@@ -282,6 +301,7 @@ namespace Client {
                     }
                 }
 
+                // The first string field found, in this order, is used as the message.
                 std::string message;
                 for (const char* key : {"message", "msg", "error"}) {
                     if (json.TryGet(key, message)) break;
@@ -290,11 +310,20 @@ namespace Client {
                 if (ContainsAny(ToLower(message), {"token", "secret", "signature", "authorization"})) {
                     message = "Sensitive authentication detail omitted.";
                 }
-                for (const std::string* secret : secrets) Redact(message, *secret);
-                if (message.size() > MaxDiagnosticLength) message.resize(MaxDiagnosticLength);
+                for (const std::string* secret : secrets) {
+                    Redact(message, *secret);
+                }
+                if (message.size() > MaxDiagnosticChars) {
+                    message.resize(MaxDiagnosticChars);
+                }
 
-                if (code.empty() && message.empty()) return "Response body omitted (no safe diagnostic fields).";
-                return (code.empty() ? "" : "code=" + code + "; ") + message;
+                if (code.empty() && message.empty()) {
+                    return "Response body omitted (no safe diagnostic fields).";
+                }
+                if (code.empty()) {
+                    return message;
+                }
+                return "code=" + code + "; " + message;
             } catch (...) {
                 return "Response body omitted (not recognized as a safe JSON error).";
             }
@@ -302,6 +331,9 @@ namespace Client {
 
         /* ========================================================================================================== */
 
+        /**
+         * @brief Map a non-2xx response to a failure kind using the status and, when the status is ambiguous, the diagnostic text.
+         */
         SubscriptionResultKind ClassifyFailure(long status, const std::string& diagnostic) {
             const std::string lower = ToLower(diagnostic);
             if (status == 401 || ContainsAny(lower, {"authentication", "invalid app key"})) {
@@ -328,6 +360,14 @@ namespace Client {
 
         /**
          * @brief These CONNACK failures need configuration changes, not another retry.
+         *
+         * 1-5 are MQTT 3.1.1 CONNACK return codes: 1 unacceptable protocol version, 2 identifier rejected,
+         * 3 server unavailable, 5 not authorized (4, bad user name or password, is retried). 103 and 104 are not
+         * MQTT 3.1.1 or Paho codes; they were carried over from the original implementation without a recorded source.
+         *
+         * Caution: MqttException::ReasonCode comes from mqtt::exception::get_reason_code(). For MQTT 3.1.1 the
+         * Paho C++ sources (token::on_failure, exception::reason_code) leave it at 0 unless the return code is
+         * >= 128, so the 1-5 entries do not appear to match in practice. Not yet confirmed against a live refusal.
          */
         bool IsPermanentMqttFailure(int reason_code) {
             static constexpr std::array<int, 6> PermanentReasons{1, 2, 3, 5, 103, 104};
@@ -341,17 +381,17 @@ namespace Client {
          *
          * @param config Endpoints for the selected environment.
          * @param credentials Signing credentials for the selected environment.
-         * @param session MQTT client ID the subscription is bound to.
+         * @param sessionId MQTT client ID the subscription is bound to.
          * @param action Subscribe or unsubscribe.
          * @return The classified HTTP outcome with a log-safe diagnostic.
          */
         SubscriptionResult PostSubscription(const WebullEnvironmentConfig& config, const WebullCredentials& credentials,
-                                            const std::string& session, SubscriptionAction action) {
+                                            const std::string& sessionId, SubscriptionAction action) {
             const std::string path = action == SubscriptionAction::Subscribe ? SubscribePath : UnsubscribePath;
             // Compact serialization keeps the signed bytes identical to the transmitted JSON body.
-            const std::string body = BuildWebullSubscriptionBody(session);
+            const std::string body = BuildWebullSubscriptionBody(sessionId);
             const std::string timestamp = UtcTimestamp();
-            const std::string nonce = NewId();
+            const std::string nonce = NewRandomHexId();
 
             std::string signature = GenerateWebullSignature(path, body, credentials.AppKey, credentials.AppSecret,
                                                             config.ApiHost, timestamp, nonce);
@@ -375,12 +415,12 @@ namespace Client {
             request.AddHeader("x-app-key", credentials.AppKey);
             request.AddHeader("x-timestamp", timestamp);
             request.AddHeader("x-signature", signature);
-            request.AddHeader("x-signature-algorithm", "HMAC-SHA1");
-            request.AddHeader("x-signature-version", "1.0");
+            request.AddHeader("x-signature-algorithm", SignatureAlgorithm);
+            request.AddHeader("x-signature-version", SignatureVersion);
             request.AddHeader("x-signature-nonce", nonce);
             request.AddHeader("x-version", "v3");
-            request.AddHeader("reqid", NewId());
-            
+            request.AddHeader("reqid", NewRandomHexId());
+
             if (credentials.AccessToken.empty() == false) request.AddHeader("x-access-token", credentials.AccessToken);
             request.SetCallback([&response](std::string data) { response = std::move(data); });
 
@@ -395,7 +435,7 @@ namespace Client {
             }
 
             const std::string diagnostic = SafeDiagnostic(response, {&credentials.AppKey, &credentials.AppSecret,
-                                                                     &credentials.AccessToken, &signature, &nonce, &session});
+                                                                     &credentials.AccessToken, &signature, &nonce, &sessionId});
             return {ClassifyFailure(status, diagnostic), status, diagnostic};
         }
 
@@ -424,6 +464,12 @@ namespace Client {
 
         /* ========================================================================================================== */
 
+        /**
+         * @brief Read one secret from Secret Service, logging why it is unavailable.
+         *
+         * @param required When false, a missing secret is not logged; lookup errors are always logged.
+         * @return The secret, or an empty string if it is missing or the lookup failed.
+         */
         std::string GetCredential(Common::SecretEnvironment environment, const std::string& name, bool required = true) {
             Common::SecretResult result = Common::SecretStore::GetWebullSecret(environment, name);
 
@@ -488,38 +534,44 @@ namespace Client {
                                         const std::string& host, const std::string& timestamp,
                                         const std::string& nonce,
                                         const std::map<std::string, std::string>& query_parameters) {
-        std::array<unsigned char, EVP_MAX_MD_SIZE> md5{};
-        unsigned md5_len = 0;
-        if (EVP_Digest(body.data(), body.size(), md5.data(), &md5_len, EVP_md5(), nullptr) != 1) return {};
+        // Webull signs: URL-encode(path & sorted "key=value" pairs joined by '&' & uppercase-hex MD5(body)),
+        // using HMAC-SHA1 keyed with app_secret + "&", then base64. The signed pairs are the query parameters
+        // plus the signing headers below.
+        std::array<unsigned char, EVP_MAX_MD_SIZE> bodyMd5{};
+        unsigned bodyMd5Length = 0;
+        if (EVP_Digest(body.data(), body.size(), bodyMd5.data(), &bodyMd5Length, EVP_md5(), nullptr) != 1) return {};
 
-        std::map<std::string, std::string> values = query_parameters;
-        values["host"] = host;
-        values["x-app-key"] = app_key;
-        values["x-signature-algorithm"] = "HMAC-SHA1";
-        values["x-signature-nonce"] = nonce;
-        values["x-signature-version"] = "1.0";
-        values["x-timestamp"] = timestamp;
+        // std::map keeps the pairs sorted by key, as the signature requires.
+        std::map<std::string, std::string> signedValues = query_parameters;
+        signedValues["host"] = host;
+        signedValues["x-app-key"] = app_key;
+        signedValues["x-signature-algorithm"] = SignatureAlgorithm;
+        signedValues["x-signature-nonce"] = nonce;
+        signedValues["x-signature-version"] = SignatureVersion;
+        signedValues["x-timestamp"] = timestamp;
 
-        // Webull signs sorted query and header fields plus the hash of the exact body sent.
-        std::string signing;
-        for (const auto& [key, value] : values) {
-            if (signing.empty() == false) signing += '&';
-            signing += key + "=" + value;
+        std::string joinedPairs;
+        for (const auto& [key, value] : signedValues) {
+            if (joinedPairs.empty() == false) joinedPairs += '&';
+            joinedPairs += key + "=" + value;
         }
-        const std::string encoded = SimpleCurlWrapper::EncodeUrl(path + "&" + signing + "&" + HexUpper(md5.data(), md5_len));
+        const std::string stringToSign = path + "&" + joinedPairs + "&" + HexUpper(bodyMd5.data(), bodyMd5Length);
+        const std::string encoded = SimpleCurlWrapper::EncodeUrl(stringToSign);
 
-        std::string key = app_secret + "&";
+        std::string hmacKey = app_secret + "&";
         std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-        unsigned digest_len = 0;
-        const unsigned char* signed_result = HMAC(EVP_sha1(), key.data(), static_cast<int>(key.size()),
-                                         reinterpret_cast<const unsigned char*>(encoded.data()), encoded.size(),
-                                         digest.data(), &digest_len);
-        Cleanse(key);
-        if (signed_result == nullptr) return {};
+        unsigned digestLength = 0;
+        const unsigned char* hmacResult = HMAC(EVP_sha1(), hmacKey.data(), static_cast<int>(hmacKey.size()),
+                                               reinterpret_cast<const unsigned char*>(encoded.data()), encoded.size(),
+                                               digest.data(), &digestLength);
+        Cleanse(hmacKey);
+        if (hmacResult == nullptr) return {};
 
-        std::array<unsigned char, 128> b64{};
-        const int b64_len = EVP_EncodeBlock(b64.data(), digest.data(), static_cast<int>(digest_len));
-        return b64_len > 0 ? std::string(reinterpret_cast<char*>(b64.data()), static_cast<std::size_t>(b64_len)) : std::string{};
+        // Large enough for base64 of EVP_MAX_MD_SIZE (64) bytes: 88 characters plus the terminator.
+        std::array<unsigned char, 128> base64{};
+        const int base64Length = EVP_EncodeBlock(base64.data(), digest.data(), static_cast<int>(digestLength));
+        if (base64Length <= 0) return {};
+        return std::string(reinterpret_cast<char*>(base64.data()), static_cast<std::size_t>(base64Length));
     }
 
     /* ============================================================================================================== */
@@ -536,6 +588,8 @@ namespace Client {
             return false;
         }
 
+        // Reap a worker that has already finished. Joining while holding Mutex cannot deadlock: once Running is
+        // false the worker has released Mutex for the last time.
         if (Worker.joinable()) Worker.join();
 
         StopRequestedFlag = false;
@@ -561,7 +615,7 @@ namespace Client {
             if (Running == false && Worker.joinable() == false) return;
             StopRequestedFlag = true;
         }
-        Cv.notify_all();
+        StopCondition.notify_all();
     }
 
     /* ============================================================================================================== */
@@ -575,7 +629,7 @@ namespace Client {
 
     bool WebullStreamingClient::WaitForStop(std::chrono::seconds timeout) {
         std::unique_lock lock(Mutex);
-        return Cv.wait_for(lock, timeout, [this] { return StopRequestedFlag; });
+        return StopCondition.wait_for(lock, timeout, [this] { return StopRequestedFlag; });
     }
 
     /* ============================================================================================================== */
@@ -606,6 +660,7 @@ namespace Client {
             }
         }
 
+        // Reset both flags so the client can be started again; this is the worker's last use of Mutex.
         {
             std::lock_guard lock(Mutex);
             Running = false;
@@ -620,18 +675,20 @@ namespace Client {
     WebullStreamingClient::SessionOutcome WebullStreamingClient::RunSession(const WebullEnvironmentConfig& config,
                                                                             const WebullCredentials& credentials,
                                                                             std::chrono::seconds& backoff) {
-        const std::string session = NewId();
+        // The MQTT client ID doubles as the session ID the HTTP subscription is bound to.
+        const std::string sessionId = NewRandomHexId();
         const std::string uri = std::format("ssl://{}:{}", config.MqttHost, MqttPort);
         Logger::Info("Webull MQTT connection attempt to " + uri, true);
 
         try {
-            MqttWrapper mqtt(uri, session);
+            MqttWrapper mqtt(uri, sessionId);
+
+            // Runs on the Paho callback thread.
             mqtt.SetMessageHandler(
                 [this](const std::string &topic, const std::string &payload) {
                     if (topic == "quote" && this->QuoteStreamCallback) {
                         std::optional<WebullQuote> quote = ParseWebullQuote(payload);
                         if (quote) {
-                            // Transfer ownership to the callback.
                             this->QuoteStreamCallback(std::move(*quote));
                         }
                         else {
@@ -646,7 +703,7 @@ namespace Client {
             // Webull binds the HTTP subscription to this already-connected MQTT client ID.
             Logger::Info("Webull MQTT connected; awaiting HTTP subscription", true);
 
-            const SubscriptionResult subscribed = PostSubscription(config, credentials, session, SubscriptionAction::Subscribe);
+            const SubscriptionResult subscribed = PostSubscription(config, credentials, sessionId, SubscriptionAction::Subscribe);
             LogSubscription("subscribe", subscribed);
 
             if (!subscribed) {
@@ -660,8 +717,10 @@ namespace Client {
             // Poll the connection so a dropped broker link ends the session even without a stop request.
             while (WaitForStop(ConnectionPollInterval) == false && mqtt.IsConnected()) {}
 
+            // Normally reached after a stop request. If the link dropped, skip the unsubscribe; the next session
+            // subscribes again under a new session ID.
             if (mqtt.IsConnected()) {
-                LogSubscription("unsubscribe", PostSubscription(config, credentials, session, SubscriptionAction::Unsubscribe));
+                LogSubscription("unsubscribe", PostSubscription(config, credentials, sessionId, SubscriptionAction::Unsubscribe));
                 mqtt.Disconnect();
             }
         } catch (const MqttException& error) {
@@ -680,7 +739,7 @@ namespace Client {
     /* ============================================================================================================== */
 
     void WebullStreamingClient::SetQuoteStreamCallback(const std::function<void(WebullQuote)> &callback) {
-        this->QuoteStreamCallback = std::move(callback);
+        this->QuoteStreamCallback = callback;
     }
 
     /* ============================================================================================================== */

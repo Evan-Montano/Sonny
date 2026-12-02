@@ -3,7 +3,8 @@
 
 #include "curlrequest.hpp"
 
-#include <cstring>
+#include <cstring> // explicit_bzero
+#include <utility>
 
 namespace Client {
 
@@ -21,7 +22,7 @@ namespace Client {
         this->HeaderDictionary[key] = value;
     }
 
-    void CurlRequest::AddHeader(const std::unordered_map<std::string, std::string> &kvp) {
+    void CurlRequest::AddHeader(const HeaderMap &kvp) {
         for (const auto &[key, value] : kvp) {
             this->AddHeader(key, value);
         }
@@ -45,7 +46,7 @@ namespace Client {
         this->FormattedUri.clear();
     }
 
-    void CurlRequest::AddParam(const std::unordered_map<std::string, std::string> &kvp) {
+    void CurlRequest::AddParam(const ParamMap &kvp) {
         for (const auto &[key, value] : kvp) {
             this->AddParam(key, value);
         }
@@ -75,21 +76,20 @@ namespace Client {
     }
 
     std::string& CurlRequest::GetFormattedUri() {
-        // Build the formatted uri and store in class member
-        std::string tmp = this->Uri;
+        std::string formatted = this->Uri;
         bool first = true;
         for (const auto& [key, value] : this->ParameterDictionary) {
-            tmp += first ? "?" : "&";
-            tmp += key + "=" + value;
+            formatted += first ? "?" : "&";
+            formatted += key + "=" + value;
             first = false;
         }
-        this->FormattedUri = tmp;
+        this->FormattedUri = std::move(formatted);
 
         return this->FormattedUri;
     }
 
     void CurlRequest::SetCallback(const std::function<void(std::string)> &cb) {
-        this->Callback = std::move(cb);
+        this->Callback = cb;
         this->CallbackSet = true;
     }
 
@@ -109,7 +109,7 @@ namespace Client {
         this->FormattedUri.clear();
     }
 
-    const std::unordered_map<std::string, std::string>& CurlRequest::GetHeaders() const {
+    const HeaderMap& CurlRequest::GetHeaders() const {
         return this->HeaderDictionary;
     }
 

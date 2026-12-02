@@ -1,3 +1,4 @@
+// failedrecordfiles.hpp
 // Tracks unsuccessful daily exports so missing-only downloads do not repeat them.
 
 #pragma once
@@ -15,15 +16,19 @@ namespace Dukascopy {
 
     /**
      * @brief Persists failed daily record filenames so missing-only downloads can skip them.
+     * The file is JSON: {"failed_record_files": ["yyyy-mm-dd.rec", ...]}.
      */
     class FailedRecordFiles {
     public:
         // CONSTRUCTOR
 
-        /** @brief Load the persisted failures, starting empty when the tracking file is absent. */
+        /**
+         * @brief Load the persisted failures, starting empty when the tracking file is absent.
+         * @throws std::invalid_argument If the tracking file exists but is not valid JSON.
+         */
         explicit FailedRecordFiles(std::filesystem::path path) : Path(std::move(path)) {
             if (Common::Storage::FileExists(Path)) {
-                const auto files = Common::JsonUtility::FromFile(Path).Get<std::vector<std::string>>("failed_record_files");
+                const auto files = Common::JsonUtility::FromFile(Path).Get<std::vector<std::string>>(JSON_KEY);
                 Files.insert(files.begin(), files.end());
             }
         }
@@ -44,6 +49,9 @@ namespace Dukascopy {
     private:
         // MEMBERS
 
+        /** @brief JSON key holding the failed filenames. Changing it orphans existing tracking files. */
+        static constexpr const char* JSON_KEY = "failed_record_files";
+
         /** @brief Location of the failure tracking JSON file. */
         std::filesystem::path Path;
 
@@ -52,6 +60,10 @@ namespace Dukascopy {
 
         // METHODS
 
+        /**
+         * @brief Adds or removes one failure and saves the whole set, skipping the write when nothing changes.
+         * @throws std::filesystem::filesystem_error If saving fails; the in-memory set is then left unchanged.
+         */
         void SetFailed(const std::string& recordFile, const bool failed) {
             if (Files.contains(recordFile) == failed) return;
 
@@ -61,7 +73,7 @@ namespace Dukascopy {
             else updated.erase(recordFile);
 
             Common::JsonUtility json;
-            json.Set("failed_record_files", std::vector<std::string>(updated.begin(), updated.end()));
+            json.Set(JSON_KEY, std::vector<std::string>(updated.begin(), updated.end()));
             Common::Storage::WriteFileAtomically(Path, json.ToString());
             Files = std::move(updated);
         }

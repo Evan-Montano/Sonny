@@ -122,6 +122,7 @@ TEST(DateTime, Weekday)
     EXPECT_TRUE(monday.IsWeekday());
     EXPECT_FALSE(saturday.IsWeekday());
 }
+
 TEST(DateTime, UtcFormattingDoesNotDependOnDisplayZone) {
     const Common::DateTime winter(2026, Common::NOV, 5, 9, 30, 0, true);
     const Common::DateTime summer(2026, Common::JUL, 6, 9, 30, 0, true);

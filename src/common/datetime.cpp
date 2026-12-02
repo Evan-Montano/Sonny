@@ -1,4 +1,4 @@
-// dtutil.cpp
+// datetime.cpp
 // Implementation of the DateTime class.
 
 #include "datetime.hpp"
@@ -10,10 +10,13 @@ namespace Common {
 
     namespace {
         using namespace std::chrono;
+
+        // Supported calendar range as a half-open interval [FIRST_DAY, END_DAY): years 1..32767.
+        // The upper bound keeps every valid year representable by DateTime's uint16_t Year field.
         constexpr auto FIRST_DAY = sys_days{year{1}/January/1};
         constexpr auto END_DAY = sys_days{year{32767}/December/31} + days{1};
-        constexpr auto FIRST_SECOND = duration_cast<seconds>(FIRST_DAY.time_since_epoch()).count();
-        constexpr auto END_SECOND = duration_cast<seconds>(END_DAY.time_since_epoch()).count();
+        constexpr auto FIRST_TIMESTAMP_SECONDS = duration_cast<seconds>(FIRST_DAY.time_since_epoch()).count();
+        constexpr auto END_TIMESTAMP_SECONDS = duration_cast<seconds>(END_DAY.time_since_epoch()).count();
 
         const std::chrono::time_zone* ResolveZone(const TimeZone zone) {
             switch (zone) {
@@ -22,17 +25,27 @@ namespace Common {
                 default: return std::chrono::current_zone();
             }
         }
+
+        // Maps the legacy bool "newYorkTime" parameters onto a TimeZone.
+        TimeZone ZoneFor(const bool newYorkTime) {
+            return newYorkTime ? TimeZone::NewYork : TimeZone::Local;
+        }
+
+        // Calendar date without validation; callers check ok() or range where needed.
+        sys_days ToDays(const std::uint16_t yearValue, const std::uint8_t monthValue, const std::uint8_t dayValue) {
+            return sys_days{year{yearValue}/month{monthValue}/day{dayValue}};
+        }
     }
 
 
     DateTime::DateTime(const UnixTimestamp &ts,
                        const bool &newYorkTime)
-        : DateTime(ts, newYorkTime ? TimeZone::NewYork : TimeZone::Local) {
+        : DateTime(ts, ZoneFor(newYorkTime)) {
     }
 
     DateTime::DateTime(const UnixTimestamp ts, const TimeZone zone)
         : Timestamp(ts), Zone(zone) {
-        CalculateDateTime();
+        CalculateCalendarFromTimestamp();
     }
 
     DateTime::DateTime(
@@ -44,23 +57,22 @@ namespace Common {
             const std::uint8_t &second,
             const bool &newYorkTime
         )
-        : DateTime(year, month, day, hour, minute, second,
-                   newYorkTime ? TimeZone::NewYork : TimeZone::Local) {
+        : DateTime(year, month, day, hour, minute, second, ZoneFor(newYorkTime)) {
     }
 
     DateTime::DateTime(const std::uint16_t year, const std::uint8_t month, const std::uint8_t day,
                        const std::uint8_t hour, const std::uint8_t minute, const std::uint8_t second,
                        const TimeZone zone)
         : Year(year), Month(month), Day(day), Hour(hour), Minute(minute), Second(second), Zone(zone) {
-        CalculateTimestamp();
+        CalculateTimestampFromCalendar();
     }
 
 
-    void DateTime::CalculateDateTime() {
+    void DateTime::CalculateCalendarFromTimestamp() {
         using namespace std::chrono;
 
         // Check before any calendar conversion or zone-offset arithmetic can overflow/wrap.
-        if (Timestamp < FIRST_SECOND || Timestamp >= END_SECOND) {
+        if (Timestamp < FIRST_TIMESTAMP_SECONDS || Timestamp >= END_TIMESTAMP_SECONDS) {
             throw std::out_of_range("DateTime must be within calendar years 1..32767 in UTC.");
         }
         const sys_seconds tp{seconds{this->Timestamp}};
@@ -70,6 +82,7 @@ namespace Common {
         const zoned_time localTime{zone, tp};
         const auto localTp = localTime.get_local_time();
 
+        // The zone offset can push an in-range UTC instant just outside the range locally.
         const local_days dayPoint = floor<days>(localTp);
         if (dayPoint.time_since_epoch() < FIRST_DAY.time_since_epoch() ||
             dayPoint.time_since_epoch() >= END_DAY.time_since_epoch()) {
@@ -86,7 +99,7 @@ namespace Common {
         this->Second = static_cast<std::uint8_t>(timeOfDay.seconds().count());
     }
 
-    void DateTime::CalculateTimestamp() {
+    void DateTime::CalculateTimestampFromCalendar() {
         using namespace std::chrono;
 
         const auto *zone = ResolveZone(Zone);
@@ -106,12 +119,14 @@ namespace Common {
             minutes{this->Minute} +
             seconds{this->Second};
 
+        // Throws nonexistent_local_time/ambiguous_local_time for DST gaps and overlaps.
         const zoned_time localTime{zone, localTp};
 
         const sys_seconds sysTp = localTime.get_sys_time();
 
         this->Timestamp = sysTp.time_since_epoch().count();
-        CalculateDateTime();
+        // Re-derive the fields from the instant so the range check also applies in the display zone.
+        CalculateCalendarFromTimestamp();
     }
 
     const UnixTimestamp &DateTime::GetTimestamp() const {
@@ -119,6 +134,7 @@ namespace Common {
     }
 
     void DateTime::SetTimestamp(const UnixTimestamp &ts) {
+        // Build a complete replacement first so a range error leaves *this unchanged.
         *this = DateTime(ts, Zone);
     }
 
@@ -126,13 +142,13 @@ namespace Common {
     DateTime DateTime::FromTimestampMilliseconds(const std::int64_t timestampMs, const TimeZone zone) {
         // C++ integer division truncates toward zero; calendar conversion needs floor instead.
         UnixTimestamp seconds = timestampMs / 1000;
-        std::int64_t remainder = timestampMs % 1000;
-        if (remainder < 0) {
+        std::int64_t remainderMs = timestampMs % 1000;
+        if (remainderMs < 0) {
             --seconds;
-            remainder += 1000;
+            remainderMs += 1000;
         }
         DateTime result(seconds, zone);
-        result.Millisecond = static_cast<std::uint16_t>(remainder);
+        result.Millisecond = static_cast<std::uint16_t>(remainderMs);
         return result;
     }
 
@@ -202,6 +218,7 @@ namespace Common {
 
     void DateTime::SetCalendar(const std::uint16_t year, const std::uint8_t month, const std::uint8_t day,
                                const std::uint8_t hour, const std::uint8_t minute, const std::uint8_t second) {
+        // Build a complete replacement first so a validation error leaves *this unchanged.
         DateTime replacement(year, month, day, hour, minute, second, Zone);
         replacement.Millisecond = Millisecond;
         *this = replacement;
@@ -210,7 +227,7 @@ namespace Common {
     std::string DateTime::ToString_TS() const {
         return std::to_string(this->Timestamp);
     }
-    
+
     std::string DateTime::ToString_DT() const {
         return std::format(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -224,45 +241,34 @@ namespace Common {
     }
 
     std::string DateTime::ToString_Date() const {
-		return std::format(
-			"{:04}-{:02}-{:02}",
-			this->Year,
-			static_cast<int>(this->Month),
-			static_cast<int>(this->Day)
-		);
+        return std::format(
+            "{:04}-{:02}-{:02}",
+            this->Year,
+            static_cast<int>(this->Month),
+            static_cast<int>(this->Day)
+        );
     }
 
     std::string DateTime::ToString_Time() const {
-		return std::format(
-			"{:02}:{:02}:{:02}",
-			static_cast<int>(this->Hour),
-			static_cast<int>(this->Minute),
-			static_cast<int>(this->Second)
-		);
+        return std::format(
+            "{:02}:{:02}:{:02}",
+            static_cast<int>(this->Hour),
+            static_cast<int>(this->Minute),
+            static_cast<int>(this->Second)
+        );
     }
 
     std::string DateTime::ToString_UTC() const {
         return std::format("{:%Y-%m-%dT%H:%M:%SZ}", std::chrono::sys_seconds{std::chrono::seconds{Timestamp}});
     }
 
-    bool DateTime::IsWeekday() const
-    {
-        std::chrono::year_month_day date{
-            std::chrono::year{Year},
-            std::chrono::month{Month},
-            std::chrono::day{Day}
-        };
-
-        std::chrono::weekday weekday{
-            std::chrono::sys_days{date}
-        };
-
-        return weekday != std::chrono::Saturday &&
-            weekday != std::chrono::Sunday;
+    bool DateTime::IsWeekday() const {
+        const std::chrono::weekday weekday{ToDays(Year, Month, Day)};
+        return weekday != std::chrono::Saturday && weekday != std::chrono::Sunday;
     }
 
     DateTime DateTime::GetCurrentDateTime(const bool& newYorkTime) {
-        return GetCurrentDateTime(newYorkTime ? TimeZone::NewYork : TimeZone::Local);
+        return GetCurrentDateTime(ZoneFor(newYorkTime));
     }
 
     DateTime DateTime::GetCurrentDateTime(const TimeZone zone) {
@@ -270,33 +276,26 @@ namespace Common {
     }
 
     DateTime DateTime::GetYesterdayDateTime(const bool &newYorkTime) {
-        DateTime res = GetCurrentDateTime(newYorkTime ? TimeZone::NewYork : TimeZone::Local);
-        res.PreviousDay();
-        return res;
+        return GetYesterdayDateTime(ZoneFor(newYorkTime));
     }
 
     DateTime DateTime::GetYesterdayDateTime(const TimeZone zone) {
-        DateTime res = FromTimestampMilliseconds(GetCurrentTimestampMilliseconds(), zone);
-        res.PreviousDay();
-        return res;
+        DateTime yesterday = GetCurrentDateTime(zone);
+        yesterday.PreviousDay();
+        return yesterday;
     }
 
     void DateTime::NextDay() {
-        using namespace std::chrono;
-        const auto target = sys_days{year{Year}/month{Month}/day{Day}} + days{1};
-        if (target < FIRST_DAY || target >= END_DAY) {
-            throw std::out_of_range("DateTime calendar day is outside years 1..32767.");
-        }
-        const year_month_day date{target};
-        // Apply the date once, avoiding invalid intermediate month/day combinations.
-        SetCalendar(static_cast<std::uint16_t>(int(date.year())),
-                    static_cast<std::uint8_t>(unsigned(date.month())),
-                    static_cast<std::uint8_t>(unsigned(date.day())), Hour, Minute, Second);
+        StepDays(1);
     }
 
     void DateTime::PreviousDay() {
+        StepDays(-1);
+    }
+
+    void DateTime::StepDays(const int dayCount) {
         using namespace std::chrono;
-        const auto target = sys_days{year{Year}/month{Month}/day{Day}} - days{1};
+        const sys_days target = ToDays(Year, Month, Day) + days{dayCount};
         if (target < FIRST_DAY || target >= END_DAY) {
             throw std::out_of_range("DateTime calendar day is outside years 1..32767.");
         }
@@ -308,18 +307,10 @@ namespace Common {
     }
 
     bool DateTime::Equal(const DateTime &dt, const bool &dayOnly) const {
-        bool res = false;
-
         if (dayOnly) {
-            res = dt.GetYear() == this->Year
-            && dt.GetMonth() == this->Month
-            && dt.GetDay() == this->Day;
+            return dt.Year == Year && dt.Month == Month && dt.Day == Day;
         }
-        else {
-            res = dt.Timestamp == Timestamp && dt.Millisecond == Millisecond;
-        }
-
-        return res;
+        return dt.Timestamp == Timestamp && dt.Millisecond == Millisecond;
     }
 
     bool DateTime::operator<(const DateTime &dt) const {
@@ -339,22 +330,8 @@ namespace Common {
     }
 
     long DateTime::operator-(const DateTime &dt) const {
-        using namespace std::chrono;
-
-        year_month_day date1(
-            year(this->Year),
-            month(this->Month),
-            std::chrono::day{this->Day}
-        );
-
-        year_month_day date2(
-            year(dt.GetYear()),
-            month(dt.GetMonth()),
-            std::chrono::day{dt.GetDay()}
-        );
-
-        auto duration = sys_days{date1} - sys_days{date2};
-        return duration.count();
+        const auto dayDifference = ToDays(Year, Month, Day) - ToDays(dt.Year, dt.Month, dt.Day);
+        return dayDifference.count();
     }
 
 }

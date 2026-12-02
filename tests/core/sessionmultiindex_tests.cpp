@@ -1,8 +1,8 @@
-#include "../indexfixtures.hpp"
 // sessionmultiindex_tests.cpp
 // Tests for SessionMultiIndex (searching every half-hour segment of an input window as one) and the
 // input-window selection settings in inputconfig.hpp.
 
+#include "../indexfixtures.hpp"
 #include "core/halfhourindex.hpp"
 #include "core/halfhourmultiindex.hpp"
 #include "core/inputconfig.hpp"
@@ -46,7 +46,7 @@ namespace {
     }
 
     Core::NormalizationParameters MakeParameters(const double mean = 0.0, const double stddev = 1.0) {
-        return Core::NormalizationParameters{.SampleCount = 100, .MidDeltaMean = mean, .MidDeltaStddev = stddev};
+        return Core::NormalizationParameters{.SampleCount = 100, .Mean = mean, .StandardDeviation = stddev};
     }
 
     /**
@@ -135,7 +135,7 @@ protected:
         const std::size_t segmentStart = segment * SessionMultiIndex::SECONDS_PER_SEGMENT;
 
         Core::HalfHourMultiIndex index(segmentStart, Fixtures::Shape(WINDOW));
-        index.SetNormalizationParameters(parameters);
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), parameters));
 
         for (const StoredWindow& window : windows) {
             std::vector<Core::MLRecord> records = window.Records;

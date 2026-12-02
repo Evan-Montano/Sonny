@@ -1,8 +1,8 @@
-#include "../indexfixtures.hpp"
 // halfhourindex_tests.cpp
 // Tests for HalfHourMultiIndex (and the HalfHourIndex base it builds on): pathing, the vectors each
 // sub-index stores, querying, persistence, and the input-window helpers in inputconfig.hpp.
 
+#include "../indexfixtures.hpp"
 #include "core/halfhourindex.hpp"
 #include "core/halfhourmultiindex.hpp"
 #include "core/inputconfig.hpp"
@@ -113,8 +113,8 @@ protected:
     static Core::NormalizationParameters MakeParameters(const double mean = 0.0, const double stddev = 1.0) {
         return Core::NormalizationParameters{
             .SampleCount = 100,
-            .MidDeltaMean = mean,
-            .MidDeltaStddev = stddev
+            .Mean = mean,
+            .StandardDeviation = stddev
         };
     }
 
@@ -158,7 +158,7 @@ protected:
         const std::size_t window = WINDOW
     ) {
         Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
-        index.SetNormalizationParameters(parameters);
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(window), parameters));
 
         std::vector<Core::MLRecord> copy = records;
         index.AddVectorsToIndex(std::span<Core::MLRecord>(copy), RecordFixturePath, recordOffset);
@@ -264,7 +264,7 @@ TEST_F(HalfHourIndex_Test, MagnitudeIndexStoresNormalizedAbsoluteDeltas) {
 
         for (std::size_t i = 0; i < WINDOW; ++i) {
             const double absolute = std::abs(records[v + i].MidDelta);
-            const float expected = static_cast<float>((absolute - parameters.MidDeltaMean) / parameters.MidDeltaStddev);
+            const float expected = static_cast<float>((absolute - parameters.Mean) / parameters.StandardDeviation);
             EXPECT_FLOAT_EQ(vectors[v][i], expected) << "vector " << v << ", second " << i;
         }
     }
@@ -291,8 +291,8 @@ TEST_F(HalfHourIndex_Test, DirectionVectorsUseWeightsBasedOnTheirConfiguredDimen
 
 TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWeightsForStorageAndQueries) {
     constexpr std::size_t window = Fixtures::Windows.back();
-    constexpr auto dimension = Fixtures::Shape(window).Dimension();
-    constexpr auto width = Fixtures::Shape(window).BucketSeconds;
+    const auto dimension = Fixtures::Shape(window).Dimension();
+    const auto width = Fixtures::Shape(window).Window.Resolutions().front();
     std::vector<Core::MLRecord> records(window,{1.0f});
     BuildIndex(records, 0, MakeParameters(), window);
     const auto vectors = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_DIRECTION));
@@ -301,7 +301,7 @@ TEST_F(HalfHourIndex_Test, LongestConfiguredDirectionIndexUsesMatchingTemporalWe
     double totalWeight = 0;
     for (auto value : vectors[0]) totalWeight += value * value;
     EXPECT_NEAR(totalWeight / dimension, 1.3, 1e-6);
-    constexpr auto positionsPerHalfLife = static_cast<std::size_t>(Fixtures::Shape(window).HalfLifeSeconds / width);
+    const auto positionsPerHalfLife = static_cast<std::size_t>(Fixtures::Shape(window).HalfLifeSeconds / width);
     EXPECT_NEAR(std::pow(vectors[0][dimension - 1 - positionsPerHalfLife] / vectors[0].back(),2), 0.5, 1e-6);
     const auto magnitudes = ReadStoredVectors(IndexPath(SEGMENT_START, window, Core::HalfHourIndex::INX_TYPE_MAGNITUDE));
     ASSERT_EQ(magnitudes.size(), 1u);
@@ -378,7 +378,7 @@ TEST_F(HalfHourIndex_Test, TiedMatchesPreferTheDaysAddedFirst) {
 
     {
         Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
-        index.SetNormalizationParameters(MakeParameters());
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters()));
 
         for (std::size_t day = 0; day < newestFirst.size(); ++day) {
             // Same directions every day; sizes differ so only the direction index ties.
@@ -405,7 +405,7 @@ TEST_F(HalfHourIndex_Test, TiedMatchesPreferTheDaysAddedFirst) {
 
 TEST_F(HalfHourIndex_Test, EmptyIndexReturnsNoResults) {
     Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
-    index.SetNormalizationParameters(MakeParameters());
+    index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters()));
 
     const auto results = index.Query(MakeRecords(WINDOW), 5);
 
@@ -415,7 +415,7 @@ TEST_F(HalfHourIndex_Test, EmptyIndexReturnsNoResults) {
 
 TEST_F(HalfHourIndex_Test, QueryRejectsIncorrectRecordCount) {
     Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
-    index.SetNormalizationParameters(MakeParameters());
+    index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters()));
 
     EXPECT_THROW(index.Query(MakeRecords(WINDOW - 1), 5), std::invalid_argument);
     EXPECT_THROW(index.Query(MakeRecords(WINDOW + 1), 5), std::invalid_argument);
@@ -449,9 +449,8 @@ TEST_F(HalfHourIndex_Test, BuildsFromTheRecordFixtureAndFindsItsOwnWindows) {
     std::vector<Core::MLRecord> segment(day.begin(), day.begin() + static_cast<std::ptrdiff_t>(segmentSize));
 
     Core::NormalizationAccumulator accumulator{};
-    for (Core::MLRecord record : segment) {
-        record.MidDelta = std::abs(record.MidDelta);
-        accumulator.AddRecord(record);
+    for (const Core::MLRecord record : segment) {
+        accumulator.Add(std::abs(record.MidDelta));
     }
 
     BuildIndex(segment, 0, accumulator.GetParameters());
@@ -520,12 +519,15 @@ TEST_F(HalfHourIndex_Test, RejectsVectorsBeforeNormalizationParameters) {
 
 TEST_F(HalfHourIndex_Test, RejectsNormalizationChangesAfterIndexing) {
     Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
-    index.SetNormalizationParameters(MakeParameters());
+    index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters()));
 
     std::vector<Core::MLRecord> records = MakeRecords(WINDOW);
     index.AddVectorsToIndex(std::span<Core::MLRecord>(records), RecordFixturePath, 0);
 
-    EXPECT_THROW(index.SetNormalizationParameters(MakeParameters(1.0, 2.0)), std::logic_error);
+    EXPECT_THROW(
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters(1.0, 2.0))),
+        std::logic_error
+    );
 }
 
 // ============================================================ //
@@ -555,8 +557,13 @@ TEST_F(HalfHourIndex_Test, PersistsBothSubIndexesButOnlyMagnitudeNormalization) 
         std::istreambuf_iterator<char>()
     );
     EXPECT_NE(normalizationJson.find(std::format("\"input_window_seconds\":{}", WINDOW)), std::string::npos);
-    EXPECT_NE(normalizationJson.find("\"mid_delta_mean\":2.5"), std::string::npos);
-    EXPECT_NE(normalizationJson.find("\"mid_delta_stddev\":3.5"), std::string::npos);
+    // Schema 5 records one statistics entry per bucket resolution; a uniform window has exactly one.
+    const auto stored = nlohmann::json::parse(normalizationJson);
+    ASSERT_EQ(stored.at("resolutions").size(), 1u);
+    EXPECT_EQ(stored.at("resolutions")[0].at("resolution_seconds"), Fixtures::Shape(WINDOW).Window.Resolutions().front());
+    EXPECT_EQ(stored.at("resolutions")[0].at("mean"), 2.5);
+    EXPECT_EQ(stored.at("resolutions")[0].at("standard_deviation"), 3.5);
+    EXPECT_EQ(stored.at("window_segments"), Fixtures::Shape(WINDOW).Window.ToJson());
 
     EXPECT_TRUE(Core::HalfHourMultiIndex::FilesExist(SEGMENT_START, Fixtures::Shape(WINDOW)));
 
@@ -593,7 +600,7 @@ TEST_F(HalfHourIndex_Test, BothIndexesRetainEveryTradingDayAfterReload) {
 
     {
         Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(window));
-        index.SetNormalizationParameters(MakeParameters());
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(window), MakeParameters()));
         for (const auto& day : days) {
             index.AddVectorsToIndex(records, day, 0);
         }
@@ -785,7 +792,7 @@ TEST_F(HalfHourIndex_Test, RebuildAbortsIfDirectionIndexCannotBeDeleted) {
         Core::HalfHourMultiIndex::DeleteFiles(SEGMENT_START, Fixtures::Shape(WINDOW));
         replacementConstructed = true;
         Core::HalfHourMultiIndex index(SEGMENT_START, Fixtures::Shape(WINDOW));
-        index.SetNormalizationParameters(MakeParameters());
+        index.SetNormalizationParameters(Fixtures::SameForEveryResolution(Fixtures::Shape(WINDOW), MakeParameters()));
         auto records = MakeRecords(WINDOW);
         index.AddVectorsToIndex(records, RecordFixturePath, 0);
     }, std::filesystem::filesystem_error);
@@ -797,11 +804,11 @@ TEST_F(HalfHourIndex_Test, RebuildAbortsIfDirectionIndexCannotBeDeleted) {
 TEST_F(HalfHourIndex_Test, EqualElapsedAgesHaveTheSameSquaredDistanceRatioAcrossResolutions) {
     const std::vector<Core::MLRecord> records(24, {1.0f});
     for (std::size_t width : {1u, 2u, 3u}) {
-        Core::IndexShape shape{records.size(), width, 6, 1.3, 5};
+        Core::IndexShape shape{Core::WindowLayout::Uniform(records.size(), width), 6, 1.3, 5};
         Core::HalfHourMultiIndex::DeleteFiles(0, shape);
         {
             Core::HalfHourMultiIndex builder(0, shape);
-            builder.SetNormalizationParameters(MakeParameters());
+            builder.SetNormalizationParameters(Fixtures::SameForEveryResolution(shape, MakeParameters()));
             builder.AddVectorsToIndex(records, RecordFixturePath, 0);
         }
         Core::HalfHourMultiIndex index(0, shape);

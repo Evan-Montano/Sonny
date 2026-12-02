@@ -1,3 +1,6 @@
+// predictionexperiment.hpp
+// The forecast engine shared by the live and offline runtimes.
+
 #pragma once
 
 #include "core/sessionmultiindex.hpp"
@@ -6,8 +9,29 @@
 #include "historicalrecordstore.hpp"
 #include "liveinputwindow.hpp"
 
+#include <deque>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <vector>
+
 namespace Runtime {
-    /** @brief Runs independent index experiments on one chronological stream of market seconds. */
+
+    /**
+     * @brief Runs every active index definition on one chronological stream of market seconds.
+     *
+     * Both runtimes feed it through Observe(), one completed second at a time: the live runtime
+     * from the Webull aggregator, the offline runtime from a replayed .rec file. Everything after
+     * that point (rolling history, segment selection, search, forecasting, scoring, and logging) is
+     * this class, so the offline runtime is the live runtime with a faster clock.
+     *
+     * Ownership and threading: owned and used by a single operation thread. Definitions with the
+     * same IndexShape and half-hour count share one SessionMultiIndex, and identical half-hour
+     * indexes are shared through Cache, so concurrent uniform and mixed-resolution definitions
+     * never load the same files twice. All definitions share one rolling history sized to the
+     * longest active window.
+     */
     class PredictionExperiment {
     public:
         // TYPES
@@ -18,11 +42,40 @@ namespace Runtime {
                                       const Core::TrainingCorpus* training = nullptr);
 
         // METHODS
+
+        /**
+         * @brief Loads the half-hour indexes around the given time before the first observation arrives.
+         */
         void Preload(std::int64_t timestampMs);
+
+        /**
+         * @brief Forecasts from a snapshot and scores it immediately against the snapshot's held-out future.
+         * Used by tests to check the forecast path without the pending-outcome machinery.
+         */
         std::vector<EvaluationRow> RunSnapshot(const LiveInputWindow::Snapshot& snapshot);
+
+        /**
+         * @brief Processes one completed market second: scores matured forecasts, then forecasts if the
+         * second is a prediction anchor. A non-consecutive second first resets the session.
+         *
+         * @return Records now held in the rolling input history.
+         */
         std::size_t Observe(LiveRecord record);
+
+        /**
+         * @brief Scores every pending forecast with the seconds observed so far, then clears all history.
+         * Horizons whose seconds never arrived are logged as incomplete.
+         */
         void ResetSession();
+
+        /**
+         * @brief One status line per definition for the runtime view.
+         */
         std::vector<std::string> Status() const;
+
+        /**
+         * @brief Directs JSON Lines events to output and writes the configuration event first.
+         */
         void SetOutput(std::ostream& output, std::string mode, std::string date);
 
     private:
@@ -64,9 +117,19 @@ namespace Runtime {
         std::vector<WindowSlot> Slots;
         const Core::TrainingCorpus* Training;
         HistoricalRecordStore HistoricalRecords;
+
+        /**
+         * @brief The newest LongestWindowSeconds() records; each definition queries its own suffix.
+         */
         LiveInputWindow History;
+
         std::size_t MaxFutureSeconds{};
+
+        /**
+         * @brief The newest MaxFutureSeconds observed seconds, from which pending forecasts are scored.
+         */
         std::deque<LiveRecord> RecentOutcomes;
+
         std::optional<std::int64_t> PreviousSecond;
         std::ostream* Output{};
         std::string Mode;

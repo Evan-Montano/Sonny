@@ -1,32 +1,55 @@
+// training.cpp
+// Loads the pinned training corpus and builds, verifies, and sizes the index collection from it.
+
 #include "training.hpp"
 
 #include "halfhourmultiindex.hpp"
-#include "transformer.hpp"
 #include "sessionmultiindex.hpp"
+#include "transformer.hpp"
+#include "windowfeatures.hpp"
 
-#include <ranges>
-#include "common/storage.hpp"
 #include "common/logger.hpp"
+#include "common/storage.hpp"
 #include "runtime/marketclock.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
-#include <openssl/sha.h>
 #include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <ranges>
 #include <set>
 #include <sys/file.h>
 
 namespace Core {
-    std::string Sha256(std::span<const unsigned char> bytes) {
-        unsigned char digest[SHA256_DIGEST_LENGTH];
-        SHA256(bytes.data(), bytes.size(), digest);
-        std::string result;
-        for (auto byte : digest)
-            result += std::format("{:02x}", byte);
-        return result;
+
+    namespace {
+
+        /**
+         * @brief Bytes held in memory per stored window besides its vectors: one 12-byte
+         * WindowLocation in each of the magnitude and direction sub-indexes.
+         */
+        constexpr std::uint64_t LOCATION_BYTES_PER_WINDOW = 2 * 12;
+
+        std::string HexDigest(const std::span<const unsigned char> digest) {
+            std::string result;
+            for (const unsigned char byte : digest)
+                result += std::format("{:02x}", byte);
+            return result;
+        }
+
     }
 
-    // Stream from disk so verification never has to deserialize an entire FAISS index.
+    std::string Sha256(std::span<const unsigned char> bytes) {
+        std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+        SHA256(bytes.data(), bytes.size(), digest.data());
+        return HexDigest(digest);
+    }
+
+    /**
+     * @brief SHA-256 of a generated file, streamed from disk so verification never has to
+     * deserialize an entire FAISS index.
+     */
     static std::string FileDigest(const std::filesystem::path& path) {
         std::ifstream file(path, std::ios::binary);
         if (!file)
@@ -43,12 +66,13 @@ namespace Core {
         std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
         if (file.bad() || !file.eof() || EVP_DigestFinal_ex(context.get(), digest.data(), nullptr) != 1)
             throw std::runtime_error("Cannot finish hashing " + path.string());
-        std::string result;
-        for (auto byte : digest)
-            result += std::format("{:02x}", byte);
-        return result;
+        return HexDigest(digest);
     }
 
+    /**
+     * @brief Every valid session from firstDate up to (not including) cutoff, keyed by date.
+     * @throws std::runtime_error If any session in range is truncated or holds non-finite records.
+     */
     static std::map<std::string, std::vector<MLRecord>> ReadTrainingDays(const std::string& firstDate,
                                                                          const std::string& cutoff) {
         std::map<std::string, std::vector<MLRecord>> days;
@@ -74,6 +98,10 @@ namespace Core {
         return days;
     }
 
+    /**
+     * @brief Content address of the corpus: the cutoff plus a hash over every day's date and record hash.
+     * Indexes built from any other set of records land in a different directory.
+     */
     static std::string TrainingIdentity(const std::string& cutoff,
                                         const std::map<std::string, std::vector<MLRecord>>& days) {
         Logger::Info(std::format("Hashing {} training sessions to identify the dataset...", days.size()), true);
@@ -110,32 +138,52 @@ namespace Core {
 
     void TrainingCorpus::BuildSegment(IndexShape shape, std::size_t segment,
                                       const std::function<void(const std::string&, bool)>& progress) const {
-        if (segment >= shape.SegmentCount())
+        if (segment >= shape.EligibleHalfHourCount())
             throw std::out_of_range("Invalid training segment");
-        const auto width = shape.BucketSeconds;
-        const auto offset = segment * Runtime::SECONDS_PER_SEGMENT;
-        const auto lastExclusive = Runtime::SESSION_SECONDS - shape.FutureSeconds;
-        const auto count = std::min(lastExclusive - offset, Runtime::SECONDS_PER_SEGMENT + shape.WindowSeconds - 1);
+
+        // Windows that start in this half-hour, and only the records those windows cover. The last
+        // FutureSeconds records of the session are reserved as the futures of the latest windows.
+        const std::size_t firstWindowStart = segment * Runtime::SECONDS_PER_SEGMENT;
+        const std::size_t recordsEnd = Runtime::SESSION_SECONDS - shape.FutureSeconds;
+        const std::size_t recordsPerFullSegment = Runtime::SECONDS_PER_SEGMENT + shape.WindowSeconds() - 1;
+        const std::size_t recordCount = std::min(recordsEnd - firstWindowStart, recordsPerFullSegment);
+        const std::vector<std::size_t> resolutions = shape.Window.Resolutions();
 
         {
-            HalfHourMultiIndex index(offset, shape, this);
-            NormalizationAccumulator accumulator;
+            HalfHourMultiIndex index(firstWindowStart, shape, this);
+
+            // Pass 1: magnitude statistics per resolution. They describe |displacement| of every
+            // possible bucket of that width in this half-hour's training records, so live queries
+            // are normalized with statistics drawn only from data before the training cutoff.
+            std::map<std::size_t, NormalizationAccumulator> accumulators;
             for (const auto& [date, day] : Days) {
-                const auto records = std::span(day).subspan(offset, count);
-                for (const auto bucket : BucketDisplacements(records, width))
-                    accumulator.AddRecord({std::abs(bucket.MidDelta)});
+                const auto records = std::span(day).subspan(firstWindowStart, recordCount);
+                const HistoricalWindowDisplacements windows(shape.Window, records);
+
+                for (const std::size_t resolutionSeconds : resolutions) {
+                    for (const float displacement : windows.AllDisplacements(resolutionSeconds))
+                        accumulators[resolutionSeconds].Add(std::abs(displacement));
+                }
+
                 if (progress)
                     progress(date, false);
             }
-            index.SetNormalizationParameters(accumulator.GetParameters());
-            // FAISS breaks ties by insertion ID. Retain the original newest-day-first order.
+
+            MagnitudeNormalization normalization;
+            for (const auto& [resolutionSeconds, accumulator] : accumulators)
+                normalization[resolutionSeconds] = accumulator.GetParameters();
+            index.SetNormalizationParameters(normalization);
+
+            // Pass 2: vectors. FAISS breaks ties by insertion ID; adding the newest day first makes
+            // tied matches prefer recent history (SessionMultiIndex::SelectNearest relies on this).
             for (const auto& [date, day] : std::views::reverse(Days)) {
-                index.AddVectorsToIndex(std::span(day).subspan(offset, count), date + ".rec", offset);
+                index.AddVectorsToIndex(std::span(day).subspan(firstWindowStart, recordCount), date + ".rec", firstWindowStart);
                 if (progress)
                     progress(date, true);
             }
         }
-        if (!HalfHourMultiIndex::FilesExist(offset, shape, this))
+
+        if (!HalfHourMultiIndex::FilesExist(firstWindowStart, shape, this))
             throw std::runtime_error("Failed to persist complete segment");
     }
 
@@ -157,7 +205,7 @@ namespace Core {
         for (const auto& index : settings.Active()) {
             if (!shapes.insert(index.Shape.Identity()).second)
                 continue;
-            for (std::size_t segment = 0; segment < index.Shape.SegmentCount(); ++segment) {
+            for (std::size_t segment = 0; segment < index.Shape.EligibleHalfHourCount(); ++segment) {
                 BuildSegment(index.Shape, segment, [&](const std::string& date, bool indexing) {
                     if (progress)
                         progress(index, segment, date, indexing);
@@ -188,9 +236,9 @@ namespace Core {
                     continue;
                 if (!built.contains(index.Shape.Identity()))
                     throw std::runtime_error(index.Name + " has no compatible build");
-                for (std::size_t segment = 0; segment < index.Shape.SegmentCount(); ++segment) {
+                for (std::size_t segment = 0; segment < index.Shape.EligibleHalfHourCount(); ++segment) {
                     Logger::Info(std::format("Verifying {} segment {} / {}...", index.Name, segment + 1,
-                                             index.Shape.SegmentCount()), true);
+                                             index.Shape.EligibleHalfHourCount()), true);
                     const auto offset = segment * SessionMultiIndex::SECONDS_PER_SEGMENT;
                     for (const auto& path : HalfHourIndex::GeneratedFiles(offset, index.Shape, *this)) {
                         if (manifest.at("files").at(path.string()) != FileDigest(path))
@@ -198,7 +246,7 @@ namespace Core {
                                                                  segment, path.string()));
                     }
                 }
-                Logger::Info(std::format("Verified all {} segments for {}.", index.Shape.SegmentCount(), index.Name), true);
+                Logger::Info(std::format("Verified all {} segments for {}.", index.Shape.EligibleHalfHourCount(), index.Name), true);
             }
             Logger::Info("Index verification complete.", true);
         } catch (const std::exception& error) {
@@ -210,12 +258,13 @@ namespace Core {
         std::uint64_t bytes = 0;
         std::map<IndexShape, std::set<std::size_t>> selections;
         for (const auto& index : settings.Active())
-            selections[index.Shape].insert(index.Segments);
+            selections[index.Shape].insert(index.HalfHourSegments);
         for (const auto& [shape, counts] : selections) {
             // Identical selections share one session object. Differing selections can briefly
             // hold both the old and new segment as the start of the window crosses a boundary.
-            const auto peak = std::min(shape.SegmentCount(), *counts.rbegin() + (counts.size() > 1 ? 1 : 0));
-            bytes += Days.size() * Runtime::SECONDS_PER_SEGMENT * (2 * shape.Dimension() * sizeof(float) + 24) * peak;
+            const auto peak = std::min(shape.EligibleHalfHourCount(), *counts.rbegin() + (counts.size() > 1 ? 1 : 0));
+            const std::uint64_t bytesPerWindow = 2 * shape.Dimension() * sizeof(float) + LOCATION_BYTES_PER_WINDOW;
+            bytes += Days.size() * Runtime::SECONDS_PER_SEGMENT * bytesPerWindow * peak;
         }
         Logger::Info(std::format("Estimated index working set: {} bytes", bytes), true);
         std::uint64_t available = std::numeric_limits<std::uint64_t>::max();

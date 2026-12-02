@@ -1,5 +1,5 @@
 // sessionmultiindex.hpp
-// Holds the class definition for SessionMultiIndex: every half-hour segment of one input window, searched as one.
+// Holds the class definition for SessionMultiIndex: the loaded half-hour indexes of one window shape, searched as one.
 
 #pragma once
 
@@ -41,6 +41,10 @@ namespace Core {
          */
         static constexpr std::size_t SECONDS_PER_SEGMENT = Runtime::SECONDS_PER_SEGMENT;
 
+        /**
+         * @brief Shares loaded half-hour indexes between definitions with the same shape, keyed by (shape, half-hour).
+         * Weak pointers, so a half-hour is freed as soon as no definition holds it.
+         */
         using SegmentCache = std::map<std::pair<IndexShape, std::size_t>, std::weak_ptr<HalfHourMultiIndex>>;
 
         // CONSTRUCTOR
@@ -100,6 +104,12 @@ namespace Core {
          * SelectNearest, and capped at maxResults overall. Magnitude distances are first converted
          * to one common scale (see MagnitudeDistanceScale); direction distances need no conversion.
          *
+         * Each half-hour preselects its candidates by its own normalized distance. For a single-
+         * resolution window the conversion is one positive factor, so that preselection is exactly
+         * the common-scale order. For a mixed-resolution window each resolution has its own factor,
+         * so the half-hour's top candidates are a close (not exact) approximation of its top
+         * candidates on the common scale; the returned distances themselves are exact.
+         *
          * @param query Raw, unnormalized window of exactly the configured input-window length.
          * @param maxResults Cap applied to each segment's candidates and again to the pooled result.
          * @return Magnitude and direction results, each nearest first.
@@ -131,7 +141,7 @@ namespace Core {
 
         /**
          * @brief Standard deviation the segments would share if they had been normalized together.
-         * Used as the common unit for magnitude distances.
+         * Used as the common unit for magnitude distances, separately for each bucket resolution.
          *
          * @param parameters Normalization parameters of each loaded segment.
          * @return The pooled population standard deviation, or 0 if there are no samples.
@@ -141,9 +151,9 @@ namespace Core {
         /**
          * @brief Factor that converts a segment's magnitude distance to the common scale.
          *
-         * A segment stores (|MidDelta| - mean) / stddev using its own statistics. The mean cancels
-         * out of a distance, so a segment's squared distance is the raw squared distance divided by
-         * its stddev^2. Segments with larger price moves (the open and close) therefore report
+         * A segment stores (|displacement| - mean) / stddev using its own statistics for that bucket
+         * resolution. The mean cancels out of a distance, so each coordinate's squared difference is
+         * the raw squared difference divided by its stddev^2. Segments with larger price moves (the open and close) therefore report
          * smaller distances for the same raw difference, and their distances cannot be compared with
          * another segment's as they are. Multiplying by (segmentStdDev / referenceStdDev)^2 puts
          * every segment in units of the reference instead.
@@ -156,10 +166,18 @@ namespace Core {
         // MEMBERS
 
         /**
-         * @brief Number of one-second records in each indexed window.
+         * @brief Window layout and weighting of every half-hour index held.
          */
         IndexShape Shape;
+
+        /**
+         * @brief Optional cache shared with other definitions; not owned.
+         */
         SegmentCache* Cache;
+
+        /**
+         * @brief Pinned training corpus the indexes were built from; null in tests that build unpinned indexes.
+         */
         const TrainingCorpus* Training;
 
         /**
@@ -173,10 +191,10 @@ namespace Core {
         std::array<bool, SEGMENT_COUNT> _unavailable{};
 
         /**
-         * @brief MagnitudeDistanceScale of each segment; 0 where the segment is not loaded or
-         * its magnitude distances cannot be compared.
+         * @brief MagnitudeDistanceScale of each segment per bucket resolution; empty where the
+         * segment is not loaded or its magnitude distances cannot be compared.
          */
-        std::array<double, SEGMENT_COUNT> _magnitudeDistanceScales{};
+        std::array<MagnitudeDistanceScales, SEGMENT_COUNT> _magnitudeDistanceScales{};
 
         // METHODS
 

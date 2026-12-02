@@ -13,9 +13,11 @@
 namespace Runtime {
     namespace {
         constexpr std::int64_t MillisecondsPerSecond = 1000;
-        // Moves smaller than this count as flat when comparing predicted and actual direction.
 
-
+        /**
+         * @brief -1, 0 or +1; moves no larger than flatEpsilon count as flat when comparing
+         * predicted and actual direction.
+         */
         int Direction(double value, double flatEpsilon) {
             if (value > flatEpsilon) return 1;
             if (value < -flatEpsilon) return -1;
@@ -34,7 +36,13 @@ namespace Runtime {
         const PredictionForecast& forecast,
         const std::span<const LiveRecord> future, std::span<const std::size_t> horizons, double flatEpsilon
     ) {
-        if (horizons.empty() || std::ranges::min(horizons) == 0 || forecast.CumulativeChanges.size() != horizons.size() || future.size() != std::ranges::max(horizons)) {
+        const bool completeFuture =
+            horizons.empty() == false &&
+            std::ranges::min(horizons) != 0 &&
+            forecast.CumulativeChanges.size() == horizons.size() &&
+            future.size() == std::ranges::max(horizons);
+
+        if (completeFuture == false) {
             throw std::invalid_argument("Evaluation requires the full held-out future.");
         }
 

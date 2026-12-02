@@ -7,6 +7,7 @@ add_executable(sonny_common_tests
     core/indexsettings_tests.cpp
     core/sessionmultiindex_tests.cpp
     core/transformer_tests.cpp
+    core/windowfeatures_tests.cpp
     client/webullstream_tests.cpp
     client/webull_proto_tests.cpp
     runtime/runtime_pipeline_tests.cpp

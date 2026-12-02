@@ -31,7 +31,7 @@ Storage uses binary units (GiB = 2³⁰ bytes, MiB = 2²⁰ bytes). Disk sizes a
 - Exact nearest-neighbor search through FAISS, with selective half-hour loading and cross-segment ranking.
 - TLS MQTT quote ingestion, signed HTTPS subscriptions, Protobuf decoding, and read-only Secret Service credential lookup.
 - Live Webull and accelerated Dukascopy replay providers share rolling inputs, chronological forecast generation and evaluation.
-- Configurable temporal resolutions, independently normalized magnitude indexes, elapsed-time direction weights and cutoff-specific training data.
+- Configurable input windows: a uniform resolution or an ordered list of mixed-resolution segments (for example coarse history followed by one-second detail), with per-resolution magnitude normalization, elapsed-time direction weights and cutoff-specific training data.
 
 ## Architecture and Data Flow
 
@@ -65,7 +65,9 @@ The entry point starts logging and the UI. Menu operations dispatch work away fr
 |---|---|
 | Historical ingestion | [Dukascopy exporter](src/dukascopy/dukascopy.cpp): hourly HTTP responses → decoded ticks → regular-session candles and records |
 | Network utilities | [CurlRequest](src/client/curlrequest.hpp) and [SimpleCurlWrapper](src/client/simplecurlwrapper.cpp): request ownership, response callbacks, TLS verification; optional browser subprocess |
-| Index construction | [Setup](src/core/setup.cpp), [normalization](src/core/transformer.cpp), and [half-hour indexes](src/core/halfhourmultiindex.cpp) |
+| Settings | [ExperimentSettings](src/core/indexsettings.cpp): parses and validates `index_settings.json` into [IndexDefinition / IndexShape](src/core/inputconfig.hpp) before any operation starts |
+| Window layout and features | [WindowLayout](src/core/windowlayout.hpp) (ordered segments → buckets) and [window features](src/core/windowfeatures.hpp): the single implementation of bucket displacements, magnitude and direction coordinates used by historical, live and offline paths |
+| Index construction | [TrainingCorpus](src/core/training.cpp) (pinned corpus, two-pass build, manifest, verification), [Setup](src/core/setup.cpp), [normalization statistics](src/core/transformer.cpp), and [half-hour indexes](src/core/halfhourmultiindex.cpp) |
 | Index selection | [SessionMultiIndex](src/core/sessionmultiindex.cpp): bounded resident segments, common-scale ranking, duplicate-window removal |
 | Streaming | [Webull client](src/client/webullstream.cpp), [MQTT wrapper](src/client/mqttwrapper.cpp), and [Protobuf schema](proto/webull/marketdata.proto) |
 | Live processing | [OneSecondAggregator](src/runtime/onesecondaggregator.cpp), [LiveInputWindow](src/runtime/liveinputwindow.cpp), and [PredictionExperiment](src/runtime/predictionexperiment.cpp) |
@@ -92,7 +94,39 @@ The `.rec` files remain signed and unnormalized. Normalized magnitudes are const
 
 ## FAISS Indexing and Search
 
-The builder pins the dates and contents of every eligible training record file in memory. Each half-hour has independent population statistics for the absolute net displacement of a bucket starting at any eligible second. The two exact FAISS `IndexFlatL2` indexes store normalized magnitude and temporally weighted direction. Each one-second anchor uses contiguous buckets ending at the input endpoint. Newest trading days enter first to preserve the existing FAISS tie order.
+The builder pins the dates and contents of every eligible training record file in memory. Each half-hour has independent population statistics, per bucket resolution, for the absolute net displacement of a bucket starting at any eligible second. The two exact FAISS `IndexFlatL2` indexes store normalized magnitude and temporally weighted direction. Each one-second anchor uses contiguous buckets ending at the input endpoint. Newest trading days enter first to preserve the existing FAISS tie order.
+
+### Input windows and vector construction
+
+An input window is an ordered list of **segments**, oldest first. Each segment has a duration and a bucket resolution; the resolution must divide the duration. A uniform window (`window_seconds` + `resolution_seconds`) is simply a one-segment layout and goes through exactly the same code. The window duration is the sum of segment durations; the vector dimension is the sum of `duration / resolution` over the segments. For example `240s@12s + 40s@2s + 20s@1s` is a 300-second window with 20 + 20 + 20 = 60 coordinates.
+
+**Time convention.** A window of W seconds anchored at time T holds W one-second records, oldest first; record k is the midpoint change over the half-open interval (T − (W − k), T − (W − k − 1)]. A bucket that starts at record offset o with resolution r therefore covers (T − (W − o), T − (W − o − r)], and its midpoint is W − o − r/2 seconds before T. Consecutive buckets share only a boundary instant: every record belongs to exactly one bucket, there are no gaps, and nothing after T is ever read. The historical future of a stored window starts immediately after its last record (record offset + W), and evaluation outcomes are always summed from one-second records starting at the anchor; they are never rounded to bucket boundaries.
+
+**Bucket value.** Each bucket's value is its net signed midpoint displacement: the one-second deltas summed in order in double precision and rounded to float once. One function (`BucketDisplacement`) does this for both historical windows and live/offline queries, so identical inputs give bit-identical vectors.
+- *Magnitude* coordinate: |net displacement|, z-scored with the half-hour's statistics for that bucket's resolution.
+- *Direction* coordinate: sign(net displacement) ∈ {−1, 0, +1}, multiplied by √(temporal weight).
+
+Moves that cancel inside a bucket contribute nothing to either feature. This is the existing semantics, kept deliberately.
+
+**Normalization across resolutions.** A 12-second bucket naturally moves more than a 1-second bucket, so each resolution has its own mean and population standard deviation. They are computed over every possible bucket start of that width in the half-hour's training records (all strictly before the cutoff, so there is no look-ahead), and stored and query vectors are normalized with the same parameters. With one resolution this is exactly the previous behavior.
+
+When several half-hours are searched together, magnitude distances are rescaled to one common scale by (σ_half-hour,r / σ_pooled,r)² per resolution r:
+- *Uniform windows:* this is the previous single factor applied to the FAISS distance.
+- *Mixed windows:* the factor differs per coordinate, so each returned candidate's distance is recomputed exactly from its stored vector.
+
+FAISS still preselects the `query_results` nearest candidates within each half-hour using that half-hour's own unscaled distance. For mixed windows the preselection can therefore differ slightly from a search done directly in the common scale; the final ranking of the returned candidates is exact.
+
+**Temporal weighting.** The weight of a direction coordinate decays with the real elapsed age of its bucket midpoint: w ∝ 2^(−age / half_life). Weights are rescaled so their mean over the coordinates equals `average_weight`, which keeps that field's meaning. Coordinates are multiplied by √w, because FAISS `IndexFlatL2` reports squared distances, so each coordinate then contributes w·(difference)². For uniform windows the midpoint ages differ from the previous end-of-bucket ages by a constant that cancels in the normalization, so weights and vectors are bit-identical to before. Magnitude coordinates are not temporally weighted.
+
+**Double weighting.** Weights apply per coordinate, not per second. A finer segment has more coordinates per second, and in the supplied mixed layouts it is also the most recent, so it gains influence twice. This is intentional and is not compensated for; it is what a mixed layout expresses. Shares of total direction weight for the supplied layouts:
+
+| Layout (half-life) | Segments (oldest → newest) | Share of window duration | Share of direction weight |
+|---|---|---|---|
+| Mixed 120s (30s) | 60s@6 · 20s@2 · 40s@1 | 50% · 17% · 33% | 4.4% · 10.4% · 85.2% |
+| Mixed 300s (75s) | 240s@12 · 40s@2 · 20s@1 | 80% · 13% · 7% | 12.5% · 37.8% · 49.7% |
+| Mixed 1800s (450s) | 1500s@60 · 240s@12 · 60s@4 | 83% · 13% · 3% | 17.2% · 42.7% · 40.1% |
+
+Magnitude influence is simply each segment's share of coordinates (one third each for Mixed 300s).
 
 In the supplied configuration, direction weight decays exponentially with age in seconds. Its mean across coordinates is 1.3, and each direction coordinate uses the square root of its weight. The magnitude search retains the pooled cross-segment distance scale. Each search requests up to 128 candidates per feature and segment and uses the existing nearest-neighbor ranking. Indexed windows must leave enough time for the full 180-second historical future in the same session.
 
@@ -475,18 +509,41 @@ Run `./build/sonny` from the project root. Edit [index_settings.json](index_sett
 | Per-index field | Meaning |
 |---|---|
 | `name` | Unique display and log identifier. |
-| `window_seconds`, `resolution_seconds` | Positive input duration and uniform bucket width. The width must divide the duration. Each bucket stores net displacement. |
+| `window_seconds`, `resolution_seconds` | Uniform form: positive input duration and bucket width. The width must divide the duration. Each bucket stores net displacement. |
+| `window_segments` | Mixed-resolution form, used instead of the two fields above (using both is rejected): an ordered, nonempty array of `{"duration_seconds": d, "resolution_seconds": r}`, oldest segment first. Each `r` must divide its `d`; the total must fit in a session together with the longest horizon. Errors name the index and field, e.g. `indexes[12] "Mixed 300s": window_segments[1].resolution_seconds must divide window_segments[1].duration_seconds`. |
 | `half_hour_segments` | Number of adjacent half-hours searched, from 1 to 13, limited to segments with eligible historical anchors. |
 | `horizons` | Distinct positive forecast offsets in elapsed seconds. Input plus longest horizon must fit in a regular session. Outcomes always use one-second deltas. |
 | `match_caps`, `query_results` | Distinct positive caps on usable matches. Optional candidate count defaults to the largest cap and must cover it. |
 | `magnitude_distance_epsilon`, `magnitude_distance_power` | Positive parameters for the magnitude match vote, `1 / (squared_distance + epsilon)^power`. Direction matches use `1 / (1 + squared_distance)`. |
 | `temporal_weighting` | Use `{"type":"none"}` for unweighted signs, or `{"type":"exponential","half_life_seconds":15,"average_weight":1.3}`. Exponential weights use elapsed age in seconds and normalize to the requested average (default 1). Stored and query direction coordinates both use the square root of each weight for FAISS squared L2. |
 
-**When to rebuild.** The index identity includes the training cutoff and training record contents, window, resolution, direction transform, and longest horizon. The longest horizon determines which historical windows have a complete future before the close. Changes to other horizons, match caps, candidate count, vote parameters, segment count, names, cadence, replay dates, or execution mode can reuse any required representations present in the completed collection. Both runtimes check the manifest and file digests before consuming observations.
+**Mixed-resolution example.**
 
-**Capacity.** A full half-hour has up to 1,800 anchors per training date. Each anchor occupies two 60-float vectors and two 12-byte disk locations, or 504 bytes. At the supplied cutoff, allow **1.93 GiB per configuration per full segment**, **3.85 GiB for two configurations**, or **9.64 GiB for all five** with one segment each. Multiply by `half_hour_segments`, then allow a shared **204 MiB** for the signed training records, plus library, allocator, transient metadata and log buffers. These are payload estimates. Runtime shares identical resident location tables. The final half-hour has fewer eligible anchors because inputs and futures must finish before the close. All five complete index collections require approximately **123 GiB** together, in addition to source records and runtime logs. During generation FAISS buffer growth can exceed the final size of a segment pair.
+```json
+{
+  "name": "Mixed 300s",
+  "window_segments": [
+    {"duration_seconds": 240, "resolution_seconds": 12},
+    {"duration_seconds": 40,  "resolution_seconds": 2},
+    {"duration_seconds": 20,  "resolution_seconds": 1}
+  ],
+  "half_hour_segments": 5,
+  "horizons": [1, 2, 4, 8, 15, 30, 60, 120, 180],
+  "match_caps": [2, 4, 8, 16, 32, 64, 128],
+  "query_results": 128,
+  "magnitude_distance_epsilon": 0.000001,
+  "magnitude_distance_power": 2,
+  "temporal_weighting": {"type": "exponential", "half_life_seconds": 75, "average_weight": 1.3}
+}
+```
 
-**Logs and comparisons.** Per-date JSON Lines files are under `storage/logs/{live,offline}/<run-id>/<date>.jsonl`. Each log starts with the complete settings snapshot and training dataset identity. Match events record ranked origins, squared distances and RMS distances per dimension. Forecast events include magnitudes, signed predictions, agreement and effective counts. Evaluation events contain actual outcomes, observed seconds, absolute errors, zero-movement baselines and directional classifications. A null actual marks an incomplete horizon. Numeric zero distinguishes a stationary actual or zero forecast in its respective field. Performance events report milliseconds per configuration and anchor. Compare complete outcomes by intersecting date, anchor, horizon and cap across the selected resolutions. Shorter windows retain their earlier forecasts.
+Uniform and mixed definitions can be active together in `multi` mode. They share one rolling history sized to the longest active window, and each definition queries its own suffix of it.
+
+**When to rebuild.** The index identity includes the training cutoff and training record contents, the full ordered segment list (uniform windows are one segment), the direction transform (half-life and average weight), and the longest horizon. The shape part reads, for example, `w300-240x12_40x2_20x1-hl75-avg1.3-future180`. The longest horizon determines which historical windows have a complete future before the close. Changes to other horizons, match caps, candidate count, vote parameters, segment count, names, cadence, replay dates, or execution mode can reuse any required representations present in the completed collection. Both runtimes check the manifest and file digests before consuming observations. **After upgrading to the mixed-resolution build, run Update Indexes once.** The shape identity and the normalization/direction sidecar schemas changed (normalization schema 5 stores one statistics entry per resolution plus `window_segments`), so earlier builds fail verification with a message to rebuild rather than being loaded. A uniform rebuild produces byte-identical FAISS index files to the previous version.
+
+**Capacity.** A full half-hour has up to 1,800 anchors per training date. Each anchor occupies two 60-float vectors and two 12-byte disk locations, or 504 bytes (generally `2 × dimension × 4 + 24`; the three supplied mixed layouts also have 60 dimensions). At the supplied cutoff, allow **1.93 GiB per configuration per full segment**, **3.85 GiB for two configurations**, or **9.64 GiB for all five** with one segment each. Multiply by `half_hour_segments`, then allow a shared **204 MiB** for the signed training records, plus library, allocator, transient metadata and log buffers. These are payload estimates. Runtime shares identical resident location tables. The final half-hour has fewer eligible anchors because inputs and futures must finish before the close. All five complete index collections require approximately **123 GiB** together, in addition to source records and runtime logs. During generation FAISS buffer growth can exceed the final size of a segment pair.
+
+**Logs and comparisons.** Per-date JSON Lines files are under `storage/logs/{live,offline}/<run-id>/<date>.jsonl`. Each log starts with the complete settings snapshot and training dataset identity. Match events record ranked origins, squared distances and RMS distances per dimension. Forecast events include magnitudes, signed predictions, agreement and effective counts. Evaluation events contain actual outcomes, observed seconds, absolute errors, zero-movement baselines and directional classifications. A null actual marks an incomplete horizon. Numeric zero distinguishes a stationary actual or zero forecast in its respective field. Performance events report milliseconds per configuration and anchor. The configuration event lists `active_indexes` (name, shape identity, input seconds, `window_segments`, dimension), and every index event carries `window_segments`. `bucket_seconds` holds the uniform resolution and is `null` for mixed windows; `segments` is still the number of half-hours searched. Compare complete outcomes by intersecting date, anchor, horizon and cap across the selected resolutions. Shorter windows retain their earlier forecasts.
 
 From **Setup**, choose **Download Missing Records (Keeps Existing)** to acquire absent or invalid days, then **Update Indexes** for the active configuration. Download/rebuild operations can take substantial time. **Run All Setup Processes (Clears Everything)** deletes corpus, record, and index directories before rebuilding; **Download Historical Records (Clears Existing)** replaces daily exports. **Clear Log File** truncates the current day's evidence after a UI confirmation. Keep experiment logs before using it.
 
@@ -505,7 +562,7 @@ ctest --test-dir build --output-on-failure
 ./tests.sh
 ```
 
-GoogleTest cases cover date/time and JSON helpers, vector construction and normalization, index persistence and ranking, segment selection, Webull signing/schema behavior, aggregation, rolling snapshots, historical lookup, and forecast construction. Tests use small fixtures and temporary storage; they do not establish external service reliability, forecast quality, or runtime throughput. `npm test` is a placeholder, not the C++ test runner.
+GoogleTest cases cover date/time and JSON helpers, window layouts (bucket boundaries, midpoint ages, contiguity, identities), vector construction (historical/query equivalence, bit-for-bit equivalence of uniform vectors with the previous implementation, per-resolution normalization, temporal weights), mixed-window settings validation, exact mixed distance rescaling, live/offline equivalence with uniform and mixed indexes together, index persistence and ranking, segment selection, Webull signing/schema behavior, aggregation, rolling snapshots, historical lookup, and forecast construction. Tests use small fixtures and temporary storage; they do not establish external service reliability, forecast quality, or runtime throughput. `npm test` is a placeholder, not the C++ test runner.
 
 ## Engineering Highlights
 
@@ -518,5 +575,7 @@ GoogleTest cases cover date/time and JSON helpers, vector construction and norma
 ## Current Limitations and Future Development
 
 Financial predictive usefulness remains unestablished. Production out-of-sample validation, stronger baselines, longer retained experiments, and forecast availability timing remain necessary. Exact flat search duplicates overlapping vectors and trades search coverage against memory; there is no compressed index or disk-backed search. Runtime RSS, query latency distributions, quote rates, construction times, and isolated evaluation throughput remain unmeasured.
+
+Mixed-resolution windows: FAISS preselection within each half-hour uses that half-hour's unscaled distances, so for mixed windows the candidate set can differ slightly from a common-scale search (see above). A layout written as several segments with the same resolution (for example `240x5_60x5`) builds the same vectors as `300x5` but has a different identity and is built separately. Direction weighting deliberately gives finer, recent segments more influence than their share of time.
 
 Historical sessions use a fixed regular-session length without a holiday/early-close calendar. The live clock rejects premarket/weekends but clamps after-hours timestamps to the final session second rather than rejecting them. The record format has no portable schema header, and experiment/index provenance is incomplete.

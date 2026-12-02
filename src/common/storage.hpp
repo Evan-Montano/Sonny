@@ -1,11 +1,13 @@
 // storage.hpp
-// Helper method declarations for filesystem shenanigans.
+// Filesystem helpers (checked whole-file and binary-record I/O, atomic replacement)
+// and the persistent application Settings singleton.
 
 #pragma once
 
-#include "../common/datetime.hpp"
-#include "../common/jsonutil.hpp"
+#include "datetime.hpp"
+#include "jsonutil.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -19,6 +21,8 @@
 
 namespace Common {
     namespace Storage {
+
+        // Storage paths are relative, so they resolve against the process working directory.
 
         /**
          * @brief Base path for corpus files directory.
@@ -39,7 +43,7 @@ namespace Common {
         const std::filesystem::path INDEXES_BASE_PATH = "storage/indexes/";
 
         /**
-         * @brief Base path for the indexes files directory.
+         * @brief Base path for the metadata files directory.
          * 
          */
         const std::filesystem::path METADATA_BASE_PATH = "storage/metadata/";
@@ -50,22 +54,26 @@ namespace Common {
          * @param path File path.
          * @return true if the file exists.
          * @return false if the file does not exist.
+         * @throws std::filesystem::filesystem_error If the path cannot be inspected.
          */
         bool FileExists(const std::filesystem::path &path);
         /** @brief Non-throwing inspection; missing files return false with no error. */
         bool FileExists(const std::filesystem::path &path, std::error_code &error) noexcept;
 
         /**
-         * @brief Returns if a file at the specified path is empty.
+         * @brief Returns if a file (or directory) at the specified path is empty.
          *
          * @param path File path.
          * @return true if the file is empty.
          * @return false if the file is not empty.
+         * @throws std::filesystem::filesystem_error If the path does not exist or cannot be inspected.
          */
         bool IsFileEmpty(const std::filesystem::path &path);
 
         /**
-         * @brief Deletes the file at the specified path.
+         * @brief Deletes the file at the specified path, if it exists.
+         *
+         * Failures are logged to the console and not rethrown.
          *
          * @param path File path.
          */
@@ -74,7 +82,9 @@ namespace Common {
         bool DeleteFile(const std::filesystem::path &path, std::error_code &error) noexcept;
 
         /**
-         * @brief Creates a file at the specified path.
+         * @brief Creates an empty file at the specified path, truncating any existing file.
+         *
+         * Failure to open the file is silently ignored.
          *
          * @param path File path.
          */
@@ -83,12 +93,14 @@ namespace Common {
         /**
          * @brief Deletes the specified directory and its contents recursively.
          *
+         * Failures are logged to the console and not rethrown.
+         *
          * @param path Directory path.
          */
         void DeleteDirectory(const std::filesystem::path &path);
 
         /**
-         * @brief Creates the specified directory.
+         * @brief Creates the specified directory and any missing parents.
          *
          * @param path Directory path.
          * @return true if the directory was created.
@@ -96,11 +108,14 @@ namespace Common {
          * @throws std::filesystem::filesystem_error If the directories cannot be created.
          */
         bool CreateDirectory(const std::filesystem::path &path);
+        /** @brief As above, but reports failure through error (and returns false) instead of throwing. */
         bool CreateDirectory(const std::filesystem::path &path, std::error_code &error);
 
         /** @brief Rename or replace a file. On failure neither file is explicitly removed. */
         void RenameFile(const std::filesystem::path &from, const std::filesystem::path &to);
         void RenameFile(const std::filesystem::path &from, const std::filesystem::path &to, std::error_code &error) noexcept;
+
+        /** @brief Size in bytes; on failure sets error and returns static_cast<std::uintmax_t>(-1). */
         std::uintmax_t FileSize(const std::filesystem::path &path, std::error_code &error) noexcept;
 
         /** @brief Open streams for domain-specific parsing/streaming; callers check their state. */
@@ -127,16 +142,17 @@ namespace Common {
             if (!file.is_open()) {
                 throw std::runtime_error("Unable to open file for reading: " + path.string());
             }
-            const std::streamoff size = file.tellg();
-            if (size < 0 || size % sizeof(T) != 0 ||
-                static_cast<std::uintmax_t>(size) > std::numeric_limits<std::size_t>::max() ||
-                size > std::numeric_limits<std::streamsize>::max()) {
+            // Opened at the end (ios::ate), so tellg() is the file size in bytes.
+            const std::streamoff sizeBytes = file.tellg();
+            if (sizeBytes < 0 || sizeBytes % sizeof(T) != 0 ||
+                static_cast<std::uintmax_t>(sizeBytes) > std::numeric_limits<std::size_t>::max() ||
+                sizeBytes > std::numeric_limits<std::streamsize>::max()) {
                 throw std::runtime_error("Invalid binary record file size: " + path.string());
             }
-            std::vector<T> records(static_cast<std::size_t>(size) / sizeof(T));
+            std::vector<T> records(static_cast<std::size_t>(sizeBytes) / sizeof(T));
             file.seekg(0);
-            if (size > 0) file.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(size));
-            if (!file || file.gcount() != size) {
+            if (sizeBytes > 0) file.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(sizeBytes));
+            if (!file || file.gcount() != sizeBytes) {
                 throw std::runtime_error("Failed reading complete file: " + path.string());
             }
             return records;
@@ -153,13 +169,14 @@ namespace Common {
         /**
          * @brief Application settings stored in a persistent JSON file.
          *
-         * Settings is a singleton. The settings file is loaded when the
-         * singleton is first accessed. Date fields are saved as signed *_MS timestamps;
-         * legacy START_DATE/END_DATE values in seconds are accepted on reload.
+         * Settings is a singleton. The settings file
+         * (storage/settings/sonny_settings.json) is loaded, or created with defaults,
+         * when the singleton is first accessed. Date fields are saved as signed
+         * START_DATE_MS/END_DATE_MS millisecond timestamps; legacy START_DATE/END_DATE
+         * values in seconds are accepted on reload and replaced on the next save.
          */
         class Settings {
         public:
-
             // METHODS
 
             /**
@@ -173,17 +190,19 @@ namespace Common {
             }
 
             /**
-             * @brief Save the current settings to disk.
+             * @brief Atomically write the current settings, including the date fields, to disk.
              */
             void Save();
 
             /**
-             * @brief Reload the settings from disk.
+             * @brief Reload the settings from disk, or reset and save defaults if the file is missing.
+             *
+             * A date field absent from the file keeps its in-memory value. Loaded dates use New York time.
              */
             void Reload();
 
             /**
-             * @brief Reset all settings to their default values.
+             * @brief Reset all settings in memory to their default values (dates become now, local time).
              */
             void Reset();
 
@@ -233,17 +252,16 @@ namespace Common {
             // MEMBERS
 
             /**
-             * @brief Begin date for export data.
+             * @brief Begin date for export data, persisted as START_DATE_MS.
              */
-            Common::DateTime START_DATE = Common::DateTime::GetCurrentDateTime();
+            Common::DateTime StartDate = Common::DateTime::GetCurrentDateTime();
 
             /**
-             * @brief End date for export data.
+             * @brief End date for export data, persisted as END_DATE_MS.
              */
-            Common::DateTime END_DATE = Common::DateTime::GetCurrentDateTime();
+            Common::DateTime EndDate = Common::DateTime::GetCurrentDateTime();
 
         private:
-
             // CONSTRUCTOR
 
             /**
@@ -254,8 +272,10 @@ namespace Common {
             }
 
             Settings(const Settings&) = delete;
-            Settings &operator=(const Settings&) = delete;
             Settings(Settings&&) = delete;
+
+            // OPERATORS
+            Settings &operator=(const Settings&) = delete;
             Settings &operator=(Settings&&) = delete;
 
             // MEMBERS
@@ -283,7 +303,6 @@ namespace Common {
             std::filesystem::path SettingsFilePath() const {
                 return SETTINGS_BASE_PATH / SETTINGS_FILE_NAME;
             }
-
         };
 
     }

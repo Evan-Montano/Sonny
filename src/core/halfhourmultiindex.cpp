@@ -1,47 +1,14 @@
 // halfhourmultiindex.cpp
-// Holds the class implementation for HalfHourMultiIndex and other definitions.
+// Builds and queries the magnitude and direction indexes of one half-hour.
 
 #include "halfhourmultiindex.hpp"
 #include "common/logger.hpp"
-#include "core/halfhourindex.hpp"
-#include "core/structures.hpp"
-#include "core/transformer.hpp"
-#include <cstdlib>
-#include <cmath>
+#include "core/windowfeatures.hpp"
+
 #include <format>
-#include <span>
 #include <stdexcept>
 
 namespace Core {
-
-    namespace {
-
-        void ApplyDirectionTemporalWeights(
-            const std::span<float> vectors,
-            const IndexShape shape
-        ) {
-            const auto vectorSize = shape.Dimension();
-            if (!vectorSize || vectors.size() % vectorSize)
-                throw std::invalid_argument("Invalid direction vector dimension");
-            if (shape.HalfLifeSeconds == 0) return;
-
-            std::vector<double> weights(vectorSize);
-            double total = 0;
-            for (std::size_t i = 0; i < vectorSize; ++i) {
-                const double age = (vectorSize - 1 - i) * shape.BucketSeconds;
-                total += weights[i] = std::exp2(-age / shape.HalfLifeSeconds);
-            }
-            std::vector<float> positionScales;
-            positionScales.reserve(vectorSize);
-            for (double weight : weights)
-                positionScales.push_back(std::sqrt(weight / total * vectorSize * shape.AverageWeight));
-
-            for (std::size_t position = 0; position < vectors.size(); ++position) {
-                vectors[position] *= positionScales[position % vectorSize];
-            }
-        }
-
-    }
 
     // =================================== //
     // HalfHourIndex_Magnitude Implementation
@@ -53,81 +20,98 @@ namespace Core {
     ) : HalfHourIndex(numOfSeconds, shape, HalfHourIndex::INX_TYPE_MAGNITUDE, training) {
     }
 
-    bool HalfHourMultiIndex::HalfHourIndex_Magnitude::HasNormalizationParameters() {
-        return this->_hasNormalizationParameters;
+    const MagnitudeNormalization& HalfHourMultiIndex::HalfHourIndex_Magnitude::GetNormalizationParameters() const {
+        return _magnitudeNormalization;
     }
 
-    const NormalizationParameters &HalfHourMultiIndex::HalfHourIndex_Magnitude::GetNormalizationParameters() const {
-        return this->_normalizationParameters;
-    }
-
-    void HalfHourMultiIndex::HalfHourIndex_Magnitude::AddVectorsToIndex(
-        const std::span<const Core::MLRecord> &segment,
-        const std::filesystem::path &recFilePath,
-        const std::size_t recordOffset
+    void HalfHourMultiIndex::HalfHourIndex_Magnitude::AddWindows(
+        const HistoricalWindowDisplacements& windows,
+        const std::filesystem::path& recordFilePath,
+        const std::size_t firstRecordIndex
     ) {
-        if (this->_hasNormalizationParameters == false) {
-            throw std::logic_error(
-                "Cannot add vectors before normalization parameters are set."
-            );
+        if (_hasNormalizationParameters == false) {
+            throw std::logic_error("Cannot add vectors before normalization parameters are set.");
         }
 
-        // IMPORTANT: Before we can add the vector(s) to this index, the data has to be
-        // the absolute magnitude AND normalized.
-        const auto width = Shape.BucketSeconds;
-        auto normalizedSegment = BucketDisplacements(segment, width);
+        const std::vector<WindowBucket> buckets = Shape.Window.Buckets();
+        const std::vector<NormalizationParameters> coordinateParameters =
+            CoordinateNormalization(buckets, _magnitudeNormalization);
 
-        for (Core::MLRecord &rec : normalizedSegment) {
-            rec.MidDelta = std::abs(rec.MidDelta);
+        const std::size_t dimension = buckets.size();
+        std::vector<float> windowDisplacements(dimension);
+
+        std::vector<float> vectors;
+        vectors.reserve(windows.WindowCount() * dimension);
+
+        for (std::size_t window = 0; window < windows.WindowCount(); ++window) {
+            windows.CopyWindowDisplacements(window, windowDisplacements);
+            AppendMagnitudeCoordinates(windowDisplacements, coordinateParameters, vectors);
         }
 
-        NormalizeRecordsVector(normalizedSegment, this->_normalizationParameters);
+        AddConsecutiveWindows(vectors, windows.WindowCount(), recordFilePath, firstRecordIndex);
 
-        // Num vectors should typically resolve to 1800, except for the final half-hour.
-        const std::size_t numVectors = segment.size() - Shape.WindowSeconds + 1;
+        Logger::Info(std::format(
+            "Added {} vectors. Magnitude index now contains {} vectors",
+            windows.WindowCount(),
+            _index.ntotal
+        ), true);
+    }
 
-        // Each vector we're passing in contains _dimension * numVectors floats.
-        // Basically it's a contiguous vector containing many vectors of _dimension size.
-        std::vector<float> vectors{};
-        vectors.reserve(numVectors * static_cast<std::size_t>(this->_dimension));
+    std::vector<float> HalfHourMultiIndex::HalfHourIndex_Magnitude::QueryVector(const std::span<const float> displacements) const {
+        if (_hasNormalizationParameters == false) {
+            throw std::logic_error("Cannot normalize a query without loaded normalization parameters.");
+        }
 
-        DetachLocations();
-        const std::array<char, 8> tradingDay = ToShortLocationArray(recFilePath);
+        const std::vector<WindowBucket> buckets = Shape.Window.Buckets();
+        const std::vector<NormalizationParameters> coordinateParameters =
+            CoordinateNormalization(buckets, _magnitudeNormalization);
 
-        for (std::size_t offset = 0; offset < numVectors; ++offset) {
-            for (std::size_t windowIndex = 0; windowIndex < Shape.WindowSeconds; windowIndex += width) {
-                const MLRecord &record = normalizedSegment[offset + windowIndex];
+        std::vector<float> queryVector;
+        queryVector.reserve(buckets.size());
+        AppendMagnitudeCoordinates(displacements, coordinateParameters, queryVector);
 
-                // MAGNITUDE SPECIFIC CODE
-                // As we parse the incoming historical span, we only care about the absolute
-                // magnitude of the quote delta between records. So this index is just tracking
-                // absolute magnitudes in changes throughout an order book stream.
-                vectors.push_back(record.MidDelta);
+        return queryVector;
+    }
+
+    void HalfHourMultiIndex::HalfHourIndex_Magnitude::RescaleDistances(
+        std::vector<QueryResult>& results,
+        const std::span<const float> queryVector,
+        const MagnitudeDistanceScales& scales
+    ) const {
+        if (scales.empty()) {
+            return;
+        }
+
+        if (Shape.Window.HasSingleResolution()) {
+            const double scale = scales.at(Shape.Window.Resolutions().front());
+
+            for (QueryResult& result : results) {
+                result.Distance = static_cast<float>(static_cast<double>(result.Distance) * scale);
             }
 
-            WindowLocation location{};
-            location.RecordIndex = static_cast<uint32_t>(recordOffset + offset);
-            location.TradingDay = tradingDay;
-
-            this->_windowLocations->push_back(location);
+            return;
         }
 
-        // Add all generated vectors to FAISS in one operation.
-        this->_index.add(
-            static_cast<faiss::idx_t>(numVectors),
-            vectors.data()
-        );
+        const std::vector<WindowBucket> buckets = Shape.Window.Buckets();
 
-        this->Updated = true;
+        std::vector<double> coordinateScales;
+        coordinateScales.reserve(buckets.size());
+        for (const WindowBucket& bucket : buckets) {
+            coordinateScales.push_back(scales.at(bucket.ResolutionSeconds));
+        }
 
-        Logger::Info(
-            std::format(
-                "Added {} vectors. Magnitude index now contains {} vectors",
-                numVectors,
-                this->_index.ntotal
-            ),
-            true
-        );
+        for (QueryResult& result : results) {
+            const std::span<const float> storedVector = StoredVector(result.VectorId);
+
+            double rescaledSquaredDistance = 0.0;
+            for (std::size_t coordinate = 0; coordinate < storedVector.size(); ++coordinate) {
+                const double difference =
+                    static_cast<double>(queryVector[coordinate]) - static_cast<double>(storedVector[coordinate]);
+                rescaledSquaredDistance += coordinateScales[coordinate] * difference * difference;
+            }
+
+            result.Distance = static_cast<float>(rescaledSquaredDistance);
+        }
     }
 
     // =================================== //
@@ -137,69 +121,41 @@ namespace Core {
     HalfHourMultiIndex::HalfHourIndex_Direction::HalfHourIndex_Direction(
         const std::size_t &numOfSeconds,
         IndexShape shape, const TrainingCorpus* training
-    ) : HalfHourIndex(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training) {
+    ) : HalfHourIndex(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training),
+        _coordinateScales(DirectionCoordinateScales(shape.Window, shape.HalfLifeSeconds, shape.AverageWeight)) {
     }
 
-    void HalfHourMultiIndex::HalfHourIndex_Direction::AddVectorsToIndex(
-        const std::span<const Core::MLRecord> &segment,
-        const std::filesystem::path &recFilePath,
-        const std::size_t recordOffset
+    void HalfHourMultiIndex::HalfHourIndex_Direction::AddWindows(
+        const HistoricalWindowDisplacements& windows,
+        const std::filesystem::path& recordFilePath,
+        const std::size_t firstRecordIndex
     ) {
-        DetachLocations();
-        const std::array<char, 8> tradingDay = ToShortLocationArray(recFilePath);
+        const std::size_t dimension = _coordinateScales.size();
+        std::vector<float> windowDisplacements(dimension);
 
-        const std::size_t numVectors = segment.size() - Shape.WindowSeconds + 1;
+        std::vector<float> vectors;
+        vectors.reserve(windows.WindowCount() * dimension);
 
-        // Each vector contains _dimension floats.
-        std::vector<float> vectors{};
-        vectors.reserve(numVectors * static_cast<std::size_t>(this->_dimension));
-
-        const auto width = Shape.BucketSeconds;
-        const auto buckets = BucketDisplacements(segment, width);
-        for (std::size_t offset = 0; offset < numVectors; ++offset) {
-            for (std::size_t windowIndex = 0; windowIndex < Shape.WindowSeconds; windowIndex += width) {
-                const MLRecord &record = buckets[offset + windowIndex];
-
-                // DIRECTION SPECIFIC
-                // As we parse the incoming historical span, we only care about the actual direction that the
-                // quote delta moved, either positive, negative, or zero(no change)
-                float direction = 0.0F;
-
-                if (record.MidDelta > 0.0F) {
-                    direction = 1.0F;
-                }
-                else if (record.MidDelta < 0.0F) {
-                    direction = -1.0F;
-                }
-
-                vectors.push_back(direction);
-            }
-
-            WindowLocation location{};
-            location.RecordIndex = static_cast<uint32_t>(recordOffset + offset);
-            location.TradingDay = tradingDay;
-
-            this->_windowLocations->push_back(location);
+        for (std::size_t window = 0; window < windows.WindowCount(); ++window) {
+            windows.CopyWindowDisplacements(window, windowDisplacements);
+            AppendDirectionCoordinates(windowDisplacements, _coordinateScales, vectors);
         }
 
-        ApplyDirectionTemporalWeights(vectors, Shape);
+        AddConsecutiveWindows(vectors, windows.WindowCount(), recordFilePath, firstRecordIndex);
 
-        // Add all generated vectors to FAISS in one operation.
-        this->_index.add(
-            static_cast<faiss::idx_t>(numVectors),
-            vectors.data()
-        );
+        Logger::Info(std::format(
+            "Added {} vectors. Direction index now contains {} vectors",
+            windows.WindowCount(),
+            _index.ntotal
+        ), true);
+    }
 
-        this->Updated = true;
+    std::vector<float> HalfHourMultiIndex::HalfHourIndex_Direction::QueryVector(const std::span<const float> displacements) const {
+        std::vector<float> queryVector;
+        queryVector.reserve(displacements.size());
+        AppendDirectionCoordinates(displacements, _coordinateScales, queryVector);
 
-        Logger::Info(
-            std::format(
-                "Added {} vectors. Direction index now contains {} vectors",
-                numVectors,
-                this->_index.ntotal
-            ),
-            true
-        );
+        return queryVector;
     }
 
     // =================================== //
@@ -214,36 +170,34 @@ namespace Core {
           Shape(shape) {
     }
 
-    void HalfHourMultiIndex::SetNormalizationParameters(const NormalizationParameters &parameters) {
-        this->_index_magnitude.SetNormalizationParameters(parameters);
-        // The direction index does not contain normalization parameters due to the nature of the data.
+    void HalfHourMultiIndex::SetNormalizationParameters(const MagnitudeNormalization& normalization) {
+        // Direction coordinates are signs, so only the magnitude sub-index is normalized.
+        _index_magnitude.SetNormalizationParameters(normalization);
     }
 
-    const NormalizationParameters &HalfHourMultiIndex::GetNormalizationParameters() const {
-        return this->_index_magnitude.GetNormalizationParameters();
+    const MagnitudeNormalization& HalfHourMultiIndex::GetNormalizationParameters() const {
+        return _index_magnitude.GetNormalizationParameters();
     }
 
     void HalfHourMultiIndex::AddVectorsToIndex(
-        const std::span<const Core::MLRecord> &segment,
+        const std::span<const Core::MLRecord> records,
         const std::filesystem::path &recFilePath,
         const std::size_t recordOffset
     ) {
-        if (segment.size() >= Shape.WindowSeconds) {
-            this->_index_magnitude.AddVectorsToIndex(segment, recFilePath, recordOffset);
-            this->_index_direction.AddVectorsToIndex(segment, recFilePath, recordOffset);
-        }
-        else {
+        if (records.size() < Shape.WindowSeconds()) {
             Logger::Warning(
-                std::format(
-                    "Not enough records to create a vector: {} records provided",
-                    segment.size()
-                ),
+                std::format("Not enough records to create a vector: {} records provided", records.size()),
                 true
             );
+            return;
         }
+
+        // Computed once and shared: both features come from the same bucket displacements.
+        const HistoricalWindowDisplacements windows(Shape.Window, records);
+
+        _index_magnitude.AddWindows(windows, recFilePath, recordOffset);
+        _index_direction.AddWindows(windows, recFilePath, recordOffset);
     }
-
-
 
     bool HalfHourMultiIndex::FilesExist(const std::size_t numOfSeconds, const IndexShape shape, const TrainingCorpus* training) {
         return HalfHourIndex::FilesExist(numOfSeconds, shape, HalfHourIndex::INX_TYPE_MAGNITUDE, training) &&
@@ -255,44 +209,28 @@ namespace Core {
         HalfHourIndex::DeleteFiles(numOfSeconds, shape, HalfHourIndex::INX_TYPE_DIRECTION, training);
     }
 
-    HalfHourMultiIndex::MultiQueryResult HalfHourMultiIndex::Query(std::span<const MLRecord> query, std::size_t maxResults) const {
-        MultiQueryResult res{};
-        MultiQuery multiQuery = this->CreateMultiQuery(query);
-
-        res.MagnitudeResults = this->_index_magnitude.Query(multiQuery.MagnitudeQuery, maxResults);
-
-        ApplyDirectionTemporalWeights(multiQuery.DirectionQuery, Shape);
-        res.DirectionResults = this->_index_direction.Query(multiQuery.DirectionQuery, maxResults);
-
-        return res;
-    }
-
-    HalfHourMultiIndex::MultiQuery HalfHourMultiIndex::CreateMultiQuery(std::span<const MLRecord> records) const {
-        MultiQuery res{};
-        std::vector<MLRecord> magnitudeQuery{};
-        magnitudeQuery.reserve(records.size());
-
-        if (records.size() != Shape.WindowSeconds) throw std::invalid_argument("Wrong query duration");
-        const auto width = Shape.BucketSeconds;
-        const auto buckets = BucketDisplacements(records, width);
-        for (std::size_t i = 0; i < buckets.size(); i += width) {
-            const auto rec = buckets[i];
-            float direction = 0.0F;
-            if (rec.MidDelta > 0.0F) {
-                direction = 1.0F;
-            }
-            else if (rec.MidDelta < 0.0F) {
-                direction = -1.0F;
-            }
-
-            res.DirectionQuery.push_back(direction);
-            magnitudeQuery.push_back({std::abs(rec.MidDelta)});
+    HalfHourMultiIndex::MultiQueryResult HalfHourMultiIndex::Query(
+        const std::span<const MLRecord> query,
+        const std::size_t maxResults,
+        const MagnitudeDistanceScales& magnitudeScales
+    ) const {
+        if (query.size() != Shape.WindowSeconds()) {
+            throw std::invalid_argument("Wrong query duration");
         }
 
-        res.MagnitudeQuery = this->_index_magnitude.NormalizeQuery(magnitudeQuery);
+        const std::vector<float> displacements = WindowDisplacements(Shape.Window, query);
 
-        return res;
+        const std::vector<float> magnitudeQuery = _index_magnitude.QueryVector(displacements);
+        const std::vector<float> directionQuery = _index_direction.QueryVector(displacements);
+
+        MultiQueryResult results{
+            .MagnitudeResults = _index_magnitude.Query(magnitudeQuery, maxResults),
+            .DirectionResults = _index_direction.Query(directionQuery, maxResults)
+        };
+
+        _index_magnitude.RescaleDistances(results.MagnitudeResults, magnitudeQuery, magnitudeScales);
+
+        return results;
     }
-
 
 }

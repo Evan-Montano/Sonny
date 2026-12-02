@@ -22,6 +22,11 @@ namespace Client {
             : std::runtime_error(message), ReasonCode(reasonCode) {}
 
         // MEMBERS
+
+        /**
+         * @brief Value of mqtt::exception::get_reason_code(): an MQTT v5 reason code, or Paho's return code when
+         * that is >= 128. Per the Paho C++ sources, MQTT 3.1.1 CONNACK refusals (1-5) and negative Paho errors arrive as 0.
+         */
         const int ReasonCode;
     };
 
@@ -33,7 +38,15 @@ namespace Client {
 
         std::string UserName;
         std::string Password;
+
+        /**
+         * @brief Maximum silence before the client pings the broker and the broker drops an unresponsive client.
+         */
         std::chrono::seconds KeepAlive{30};
+
+        /**
+         * @brief Ask the broker to discard any session state (subscriptions, queued messages) from earlier connections.
+         */
         bool CleanSession = true;
 
         /**
@@ -48,10 +61,19 @@ namespace Client {
     /**
      * @brief Owns one MQTT 3.1.1 client connection and forwards broker events to the registered handlers.
      * Handlers run on the Paho callback thread, so they should be set before Connect() and stay cheap.
+     * The handlers are not synchronized: replacing one while connected is a data race.
      */
     class MqttWrapper {
     public:
         // CONSTRUCTOR
+
+        /**
+         * @brief Create a disconnected client. Nothing is sent until Connect().
+         *
+         * @param serverUri Broker address, e.g. "ssl://host:port".
+         * @param clientId MQTT client ID presented to the broker.
+         * @throws MqttException If Paho rejects the URI or client ID.
+         */
         MqttWrapper(std::string serverUri, std::string clientId);
 
         MqttWrapper(const MqttWrapper&) = delete;
@@ -97,6 +119,9 @@ namespace Client {
     private:
         // MEMBERS
 
+        /**
+         * @brief Holds the Paho client so Paho headers stay out of this header; defined in the .cpp.
+         */
         class Impl;
 
         std::string ServerUri;

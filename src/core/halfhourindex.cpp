@@ -1,8 +1,7 @@
 // halfhourindex.cpp
-// Class and method implementations for all things pertaining to the building and querying of market futures.
+// Loading, saving, validating, and searching one half-hour FAISS index and its sidecar files.
 
 #include "halfhourindex.hpp"
-#include "../common/jsonutil.hpp"
 #include "../common/storage.hpp"
 #include "../common/logger.hpp"
 #include "transformer.hpp"
@@ -10,6 +9,8 @@
 
 #include <algorithm>
 #include <format>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -48,24 +49,54 @@ namespace Core {
 
     namespace {
 
+        /**
+         * @brief Sidecar schema versions. Bump when the meaning or layout of a sidecar changes so that
+         * indexes built by older code are rejected instead of being misread.
+         * Version 5 / 3 introduced window_segments (mixed-resolution windows).
+         */
+        constexpr int NORMALIZATION_SCHEMA_VERSION = 5;
+        constexpr int DIRECTION_SCHEMA_VERSION = 3;
+
         std::filesystem::path DirectionConfigurationPath(const std::filesystem::path& metadataPath) {
             return metadataPath.parent_path() / (metadataPath.stem().string() + ".direction.json");
         }
 
-        bool DirectionConfigurationMatches(const std::filesystem::path& metadataPath, const IndexShape window) {
+        std::string DirectionTransformName(const IndexShape& shape) {
+            return shape.HalfLifeSeconds != 0.0 ? "sign_sqrt_normalized_exponential" : "sign";
+        }
+
+        bool DirectionConfigurationMatches(const std::filesystem::path& metadataPath, const IndexShape& shape) {
             try {
-                const auto json = Common::JsonUtility::FromFile(DirectionConfigurationPath(metadataPath));
-                return json.Get<int>("schema_version") == 2 &&
-                    json.Get<std::string>("transform") == (window.HalfLifeSeconds ? "sign_sqrt_normalized_exponential" : "sign") &&
-                    json.Get<std::size_t>("input_window_seconds") == window.WindowSeconds &&
-                    json.Get<double>("half_life_seconds") == window.HalfLifeSeconds &&
-                    json.Get<std::size_t>("bucket_seconds") == window.BucketSeconds &&
-                    json.Get<std::size_t>("dimension") == window.Dimension() &&
-                    json.Get<double>("average_weight") == window.AverageWeight;
+                std::ifstream input(DirectionConfigurationPath(metadataPath));
+                const nlohmann::json json = nlohmann::json::parse(input);
+
+                return json.at("schema_version") == DIRECTION_SCHEMA_VERSION &&
+                    json.at("transform") == DirectionTransformName(shape) &&
+                    json.at("input_window_seconds") == shape.WindowSeconds() &&
+                    json.at("window_segments") == shape.Window.ToJson() &&
+                    json.at("dimension") == shape.Dimension() &&
+                    json.at("half_life_seconds") == shape.HalfLifeSeconds &&
+                    json.at("average_weight") == shape.AverageWeight;
             }
             catch (const std::exception&) {
                 return false;
             }
+        }
+
+        /**
+         * @brief Text form of the normalization statistics for the payload seal; empty for direction indexes.
+         */
+        std::string NormalizationDescriptor(const MagnitudeNormalization& normalization) {
+            std::string descriptor;
+
+            for (const auto& [resolutionSeconds, parameters] : normalization) {
+                descriptor += std::format(
+                    "{}:{}:{}:{};",
+                    resolutionSeconds, parameters.SampleCount, parameters.Mean, parameters.StandardDeviation
+                );
+            }
+
+            return descriptor;
         }
 
         /**
@@ -81,7 +112,7 @@ namespace Core {
                 directory /= training->Identity;
                 directory /= shape.Identity();
             }
-            directory /= std::format("{}s", shape.WindowSeconds);
+            directory /= std::format("{}s", shape.WindowSeconds());
 
             if (indexType.has_value()) {
                 directory /= *indexType;
@@ -376,13 +407,47 @@ namespace Core {
         }
     }
 
+    void HalfHourIndex::AddConsecutiveWindows(
+        const std::span<const float> vectors,
+        const std::size_t windowCount,
+        const std::filesystem::path& recordFilePath,
+        const std::size_t firstRecordIndex
+    ) {
+        if (vectors.size() != windowCount * static_cast<std::size_t>(_dimension)) {
+            throw std::invalid_argument("Vector buffer does not hold windowCount vectors of this index's dimension");
+        }
+
+        DetachLocations();
+        const std::array<char, 8> tradingDay = ToShortLocationArray(recordFilePath);
+
+        for (std::size_t window = 0; window < windowCount; ++window) {
+            _windowLocations->push_back(WindowLocation{
+                .RecordIndex = static_cast<uint32_t>(firstRecordIndex + window),
+                .TradingDay = tradingDay
+            });
+        }
+
+        _index.add(static_cast<faiss::idx_t>(windowCount), vectors.data());
+        Updated = true;
+    }
+
     std::string HalfHourIndex::PayloadIdentity() const {
-        const auto parameters = _normalizationParameters;
-        const auto descriptor = std::format("{}|{}|{}|{}|{}|{}|{}", _metadataPath.string(),
-            Sha256({_index.codes.data(),_index.codes.size()}),
-            Sha256({reinterpret_cast<const unsigned char*>(_windowLocations->data()),_windowLocations->size()*sizeof(WindowLocation)}),
-            parameters.SampleCount,parameters.MidDeltaMean,parameters.MidDeltaStddev,_index.ntotal);
-        return Sha256({reinterpret_cast<const unsigned char*>(descriptor.data()),descriptor.size()});
+        const std::span<const unsigned char> vectorBytes(_index.codes.data(), _index.codes.size());
+        const std::span<const unsigned char> locationBytes(
+            reinterpret_cast<const unsigned char*>(_windowLocations->data()),
+            _windowLocations->size() * sizeof(WindowLocation)
+        );
+
+        const std::string descriptor = std::format(
+            "{}|{}|{}|{}|{}",
+            _metadataPath.string(),
+            Sha256(vectorBytes),
+            Sha256(locationBytes),
+            NormalizationDescriptor(_magnitudeNormalization),
+            _index.ntotal
+        );
+
+        return Sha256({reinterpret_cast<const unsigned char*>(descriptor.data()), descriptor.size()});
     }
 
     void HalfHourIndex::LoadMetadata() {
@@ -412,121 +477,93 @@ namespace Core {
 
     void HalfHourIndex::LoadNormalizationParameters() {
         if (Common::Storage::FileExists(_normalizationPath) == false) {
-            throw std::runtime_error(
-                std::format(
-                    "Normalization parameters missing: {}. "
-                    "The historical indexes must be rebuilt.",
-                    _normalizationPath.string()
-                )
-            );
+            throw std::runtime_error(std::format(
+                "Normalization parameters missing: {}. The historical indexes must be rebuilt.",
+                _normalizationPath.string()
+            ));
         }
 
-        Common::JsonUtility json = Common::JsonUtility::FromFile(_normalizationPath);
+        std::ifstream input(_normalizationPath);
+        const nlohmann::json json = nlohmann::json::parse(input);
 
-        const int schemaVersion = json.Get<int>("schema_version");
-
-        if (schemaVersion != 4) {
-            throw std::runtime_error(
-                std::format(
-                    "Unsupported normalization schema version: {}. "
-                    "The indexes for the configured input window must be rebuilt.",
-                    schemaVersion
-                )
-            );
+        const int schemaVersion = json.at("schema_version").get<int>();
+        if (schemaVersion != NORMALIZATION_SCHEMA_VERSION) {
+            throw std::runtime_error(std::format(
+                "Unsupported normalization schema version: {}. Run Update Indexes to rebuild.",
+                schemaVersion
+            ));
         }
 
-        const std::vector<std::string> expectedFeatureOrder{
-            "absolute_bucket_displacement"
-        };
-
-        const auto featureOrder = json.Get<std::vector<std::string>>("feature_order");
-
-        if (featureOrder != expectedFeatureOrder) {
-            throw std::runtime_error(
-                "Normalization feature order does not match Sonny's MLRecord layout."
-            );
+        const std::vector<std::string> expectedFeatureOrder{"absolute_bucket_displacement"};
+        if (json.at("feature_order").get<std::vector<std::string>>() != expectedFeatureOrder) {
+            throw std::runtime_error("Normalization feature order does not match Sonny's MLRecord layout.");
         }
 
-        const auto storedWindow =
-            json.Get<std::size_t>("input_window_seconds");
+        const std::size_t storedWindowSeconds = json.at("input_window_seconds").get<std::size_t>();
+        const bool sameLayout =
+            storedWindowSeconds == Shape.WindowSeconds() &&
+            json.at("window_segments") == Shape.Window.ToJson() &&
+            json.at("dimension").get<int>() == _dimension;
 
-        if (storedWindow != Shape.WindowSeconds || json.Get<int>("dimension") != _dimension ||
-            json.Get<std::size_t>("bucket_seconds") != Shape.BucketSeconds) {
-            throw std::runtime_error(
-                std::format(
-                    "Normalization parameters use a {}-second input window; "
-                    "the configured input window is {} seconds.",
-                    storedWindow,
-                    Shape.WindowSeconds
-                )
-            );
+        if (sameLayout == false) {
+            throw std::runtime_error(std::format(
+                "Normalization parameters were built for a different window layout ({} seconds); "
+                "the configured layout is {}.",
+                storedWindowSeconds,
+                Shape.Window.Description()
+            ));
         }
 
-        if (json.Get<std::string>("standard_deviation") != "population") {
-            throw std::runtime_error(
-                "Unsupported normalization standard deviation convention."
-            );
+        if (json.at("standard_deviation") != "population") {
+            throw std::runtime_error("Unsupported normalization standard deviation convention.");
         }
 
-        NormalizationParameters parameters{
-            .SampleCount = json.Get<std::uint64_t>("sample_count"),
+        MagnitudeNormalization normalization;
+        for (const nlohmann::json& entry : json.at("resolutions")) {
+            const NormalizationParameters parameters{
+                .SampleCount = entry.at("sample_count").get<std::uint64_t>(),
+                .Mean = entry.at("mean").get<double>(),
+                .StandardDeviation = entry.at("standard_deviation").get<double>()
+            };
 
-            .MidDeltaMean = json.Get<double>("mid_delta_mean"),
-            .MidDeltaStddev = json.Get<double>("mid_delta_stddev")
-        };
+            normalization[entry.at("resolution_seconds").get<std::size_t>()] = parameters;
+        }
 
-        ValidateNormalizationParameters(parameters);
-
-        _normalizationParameters = parameters;
+        ValidateMagnitudeNormalization(normalization);
+        _magnitudeNormalization = std::move(normalization);
         _hasNormalizationParameters = true;
 
-        Logger::Info(
-            std::format(
-                "Loaded normalization parameters: {} ({} samples)",
-                _normalizationPath.string(),
-                parameters.SampleCount
-            ),
-            true
-        );
+        Logger::Info(std::format("Loaded normalization parameters: {}", _normalizationPath.string()), true);
     }
 
     void HalfHourIndex::SaveNormalizationParametersToDisk() const {
-        if (_hasNormalizationParameters == false && this->_indexType.has_value() && *this->_indexType == INX_TYPE_MAGNITUDE) {
-            throw std::runtime_error(
-                "Cannot save an index without normalization parameters."
-            );
+        if (_hasNormalizationParameters == false) {
+            throw std::runtime_error("Cannot save an index without normalization parameters.");
         }
 
-        Common::JsonUtility json{};
+        nlohmann::json resolutions = nlohmann::json::array();
+        for (const auto& [resolutionSeconds, parameters] : _magnitudeNormalization) {
+            resolutions.push_back({
+                {"resolution_seconds", resolutionSeconds},
+                {"sample_count", parameters.SampleCount},
+                {"mean", parameters.Mean},
+                {"standard_deviation", parameters.StandardDeviation}
+            });
+        }
 
-        json.Set("schema_version", 4);
-        json.Set("input_window_seconds", Shape.WindowSeconds);
-        json.Set("bucket_seconds", Shape.BucketSeconds);
-        json.Set("dimension", _dimension);
+        const nlohmann::json json{
+            {"schema_version", NORMALIZATION_SCHEMA_VERSION},
+            {"input_window_seconds", Shape.WindowSeconds()},
+            {"window_segments", Shape.Window.ToJson()},
+            {"dimension", _dimension},
+            {"feature_order", {"absolute_bucket_displacement"}},
+            {"standard_deviation", "population"},
+            {"resolutions", std::move(resolutions)}
+        };
 
-        json.Set(
-            "feature_order",
-            std::vector<std::string>{
-                "absolute_bucket_displacement"
-            }
-        );
+        Common::Storage::WriteFileAtomically(_normalizationPath, json.dump());
 
-        json.Set("standard_deviation", "population");
-
-        json.Set("sample_count", _normalizationParameters.SampleCount);
-
-        json.Set("mid_delta_mean", _normalizationParameters.MidDeltaMean);
-        json.Set("mid_delta_stddev", _normalizationParameters.MidDeltaStddev);
-
-        Common::Storage::WriteFileAtomically(_normalizationPath, json.ToString());
-
-        Logger::Info(
-            std::format(
-                "Saved normalization parameters: {}",
-                _normalizationPath.string()
-            ),
-            true
-        );
+        Logger::Info(std::format("Saved normalization parameters: {}", _normalizationPath.string()), true);
     }
 
     void HalfHourIndex::LoadDirectionConfiguration() const {
@@ -537,49 +574,54 @@ namespace Core {
     }
 
     void HalfHourIndex::SaveDirectionConfigurationToDisk() const {
-        Common::JsonUtility json{};
-        json.Set("schema_version", 2);
-        json.Set("transform", Shape.HalfLifeSeconds ? "sign_sqrt_normalized_exponential" : "sign");
-        json.Set("input_window_seconds", Shape.WindowSeconds);
-        json.Set("bucket_seconds", Shape.BucketSeconds);
-        json.Set("dimension", _dimension);
-        json.Set("half_life_seconds", Shape.HalfLifeSeconds);
-        json.Set("average_weight", Shape.AverageWeight);
-        Common::Storage::WriteFileAtomically(DirectionConfigurationPath(_metadataPath), json.ToString());
+        const nlohmann::json json{
+            {"schema_version", DIRECTION_SCHEMA_VERSION},
+            {"transform", DirectionTransformName(Shape)},
+            {"input_window_seconds", Shape.WindowSeconds()},
+            {"window_segments", Shape.Window.ToJson()},
+            {"dimension", _dimension},
+            {"half_life_seconds", Shape.HalfLifeSeconds},
+            {"average_weight", Shape.AverageWeight}
+        };
+
+        Common::Storage::WriteFileAtomically(DirectionConfigurationPath(_metadataPath), json.dump());
     }
 
-    void HalfHourIndex::SetNormalizationParameters(const NormalizationParameters &parameters) {
+    void HalfHourIndex::SetNormalizationParameters(const MagnitudeNormalization& normalization) {
         if (_index.ntotal > 0) {
-            throw std::logic_error(
-                "Cannot change normalization parameters after vectors have been indexed."
-            );
+            throw std::logic_error("Cannot change normalization parameters after vectors have been indexed.");
         }
 
-        ValidateNormalizationParameters(parameters);
+        ValidateMagnitudeNormalization(normalization);
 
-        _normalizationParameters = parameters;
+        _magnitudeNormalization = normalization;
         _hasNormalizationParameters = true;
         Updated = true;
     }
 
-    std::vector<float> HalfHourIndex::NormalizeQuery(std::span<const MLRecord> records) const {
-        if (_hasNormalizationParameters == false && this->_indexType.has_value() && *this->_indexType == INX_TYPE_MAGNITUDE) {
-            throw std::logic_error(
-                "Cannot normalize a query without loaded normalization parameters."
-            );
+    void HalfHourIndex::ValidateMagnitudeNormalization(const MagnitudeNormalization& normalization) const {
+        std::vector<std::size_t> suppliedResolutions;
+
+        for (const auto& [resolutionSeconds, parameters] : normalization) {
+            ValidateNormalizationParameters(parameters);
+            suppliedResolutions.push_back(resolutionSeconds);
         }
 
-        if (records.size() != Shape.Dimension()) {
-            throw std::invalid_argument(
-                std::format(
-                    "Query contains {} records; expected {}.",
-                    records.size(),
-                    Shape.WindowSeconds
-                )
-            );
+        // std::map iterates in ascending key order, matching WindowLayout::Resolutions.
+        if (suppliedResolutions != Shape.Window.Resolutions()) {
+            throw std::invalid_argument("Normalization parameters must cover exactly the window layout's resolutions.");
+        }
+    }
+
+    std::span<const float> HalfHourIndex::StoredVector(const std::int64_t vectorId) const {
+        if (vectorId < 0 || vectorId >= _index.ntotal) {
+            throw std::out_of_range(std::format("No stored vector with FAISS ID {}", vectorId));
         }
 
-        return NormalizeRecordsToVector(records, _normalizationParameters);
+        const std::size_t dimension = static_cast<std::size_t>(_dimension);
+        const float* firstValue = _index.get_xb() + static_cast<std::size_t>(vectorId) * dimension;
+
+        return {firstValue, dimension};
     }
 
     std::vector<HalfHourIndex::QueryResult> HalfHourIndex::Query(const std::vector<float> &normalizedQuery, const std::size_t maxResults) const {
@@ -626,7 +668,8 @@ namespace Core {
                     res.push_back(QueryResult{
                         .Distance = distances[i],
                         .TradingDayId = location.TradingDay,
-                        .RecordIndex = location.RecordIndex
+                        .RecordIndex = location.RecordIndex,
+                        .VectorId = id
                     });
                 }
             }

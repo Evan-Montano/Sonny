@@ -7,8 +7,14 @@
 #include <string_view>
 
 namespace Common {
+    /**
+     * @brief Credential scope; stored as the "environment" attribute ("live" or "sandbox").
+     */
     enum class SecretEnvironment { Live, Sandbox };
 
+    /**
+     * @brief Reason a credential lookup produced no value.
+     */
     enum class SecretError { Missing, ServiceUnavailable, Locked, LookupFailed };
 
     /**
@@ -17,10 +23,18 @@ namespace Common {
     struct SecretResult {
         // MEMBERS
 
+        /** @brief The credential; empty unless HasValue. */
         std::string Value;
+
+        /** @brief Failure reason; meaningful only when HasValue is false. */
         SecretError Error = SecretError::Missing;
+
         bool HasValue = false;
+
+        /** @brief The requested credential name, for diagnostics. */
         std::string CredentialName;
+
+        /** @brief User-facing explanation of the failure; never contains the secret. */
         std::string Detail;
 
         // OPERATORS
@@ -45,6 +59,8 @@ namespace Common {
         /**
          * @brief Retrieve a Webull credential from Secret Service.
          * Environment is part of the lookup so credentials cannot cross between live and sandbox.
+         * Entries are matched by the attributes application=sonny, provider=webull,
+         * environment=live|sandbox and name=<name>. An empty stored value counts as missing.
          *
          * @param environment Live or sandbox credential scope.
          * @param name Credential name, such as app_key or app_secret.

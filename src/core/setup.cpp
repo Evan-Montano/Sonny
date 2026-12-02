@@ -79,7 +79,7 @@ namespace Core {
                         }),
 
                         ftxui::hbox({
-                            ftxui::text("Current segment: "),
+                            ftxui::text("Current half-hour: "),
                             ftxui::text(currentSegment) | ftxui::bold,
                         }),
 
@@ -104,14 +104,16 @@ namespace Core {
 
             UI::Get().Refresh();
 
-            const TrainingCorpus training(settings.TrainingFrom, settings.Cutoff);
+            const TrainingCorpus training(settings.TrainingFrom, settings.TrainingBefore);
             UI::Get().Update([&] {
-                for (const auto& shape : shapes) totalUnits += training.Days.size() * shape.SegmentCount() * 2;
+                // Each half-hour reads every training day twice: once for statistics, once for vectors.
+                for (const auto& shape : shapes) totalUnits += training.Days.size() * shape.EligibleHalfHourCount() * 2;
             });
             training.Rebuild(settings, [&](const IndexDefinition& index, std::size_t segment, const std::string& date, bool indexing) {
                 UI::Get().Update([&] {
-                    currentWindow = std::format("{} ({}s / {}s)", index.Name, index.Shape.WindowSeconds, index.Shape.BucketSeconds);
-                    currentSegment = std::format("{} / {}", segment + 1, index.Shape.SegmentCount());
+                    currentWindow = std::format("{} ({}, {} dimensions)", index.Name, index.Shape.Window.Description(),
+                                                index.Shape.Dimension());
+                    currentSegment = std::format("{} / {}", segment + 1, index.Shape.EligibleHalfHourCount());
                     currentDate = date;
                     status = indexing ? "Indexing one-second anchors" : "Calculating magnitude statistics";
                     ++completedUnits;

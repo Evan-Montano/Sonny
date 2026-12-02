@@ -1,3 +1,6 @@
+// runtime.cpp
+// The live and offline runtime operations: verify indexes, then stream market seconds into one PredictionExperiment.
+
 #include "runtime.hpp"
 #include "../ui/ui.hpp"
 #include "core/inputconfig.hpp"
@@ -68,8 +71,8 @@ namespace Runtime {
                                                     ? "SANDBOX"
                                                     : "LIVE"};
 
-        viewState.InputCapacity = settings.LongestWindow();
-        viewState.FlatEpsilon = settings.FlatEpsilon;
+        viewState.InputCapacity = settings.LongestWindowSeconds();
+        viewState.FlatEpsilon = settings.FlatMoveEpsilon;
         viewState.ExecutionMode = settings.Multi ? "multi" : "single";
         auto view = UI::Get().PushView(
             ftxui::CatchEvent(ftxui::Renderer([&viewState] { return RenderQuoteView(viewState); }),
@@ -89,7 +92,7 @@ namespace Runtime {
                                   return false;
                               }));
 
-        const Core::TrainingCorpus training(settings.TrainingFrom, settings.Cutoff);
+        const Core::TrainingCorpus training(settings.TrainingFrom, settings.TrainingBefore);
         if (!Running)
             return;
         Logger::Info("Acquiring index read lock and checking available memory...", true);
@@ -109,7 +112,7 @@ namespace Runtime {
         auto beginDate = [&](const std::string& date) {
             if (date == currentDate)
                 return;
-            if (date < settings.Cutoff)
+            if (date < settings.TrainingBefore)
                 throw std::runtime_error("Runtime precedes training cutoff");
             experiment.ResetSession();
             if (output.is_open())
@@ -131,7 +134,7 @@ namespace Runtime {
                 beginDate(date);
                 QuoteViewState sessionState{.Environment = "DUKASCOPY REPLAY"};
                 sessionState.ExecutionMode = settings.Multi ? "multi" : "single";
-                sessionState.FlatEpsilon = settings.FlatEpsilon;
+                sessionState.FlatEpsilon = settings.FlatMoveEpsilon;
                 sessionState.InputCapacity = viewState.InputCapacity;
                 const auto open = Core::SessionOpen(date).GetTimestampMilliseconds();
                 experiment.Preload(open);
@@ -172,7 +175,7 @@ namespace Runtime {
                 StopSignal.notify_one();
             };
             OneSecondAggregator aggregator([&](const LiveRecord& r) { enqueue(r); },
-                                           [&] { enqueue(std::nullopt); }, settings.MaxCarriedSeconds);
+                                           [&] { enqueue(std::nullopt); }, settings.MaxCarriedForwardSeconds);
             std::uint64_t quoteCount = 0;
             auto nextRefresh = std::chrono::steady_clock::time_point{};
             QuoteClient.SetQuoteStreamCallback([&](Client::WebullQuote quote) {

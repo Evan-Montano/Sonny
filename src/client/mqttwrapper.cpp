@@ -35,12 +35,23 @@ namespace Client {
             }
 
             // MEMBERS
+
+            /**
+             * @brief Written on the Paho thread and read by IsConnected() on the owner's thread, hence atomic.
+             */
             std::atomic<bool> Connected{false};
+
+            /**
+             * @brief Assigned on the owner's thread and called on the Paho thread without locking; see MqttWrapper.
+             */
             MqttMessageHandler OnMessage;
             MqttConnectionLostHandler OnConnectionLost;
         };
 
-        MqttException Translate(const mqtt::exception& error) {
+        /**
+         * @brief Convert a Paho exception so Paho types do not leak to callers.
+         */
+        MqttException ToMqttException(const mqtt::exception& error) {
             return MqttException(error.what(), error.get_reason_code());
         }
     }
@@ -68,7 +79,7 @@ namespace Client {
             this->Implementation = std::make_unique<Impl>(this->ServerUri, this->ClientId);
         }
         catch (const mqtt::exception& error) {
-            throw Translate(error);
+            throw ToMqttException(error);
         }
     }
 
@@ -100,7 +111,7 @@ namespace Client {
             this->Implementation->AsyncClient.connect(connectOptions)->wait();
         }
         catch (const mqtt::exception& error) {
-            throw Translate(error);
+            throw ToMqttException(error);
         }
     }
 
@@ -109,12 +120,16 @@ namespace Client {
             this->Implementation->AsyncClient.disconnect()->wait();
         }
         catch (const mqtt::exception& error) {
-            throw Translate(error);
+            throw ToMqttException(error);
         }
     }
 
     bool MqttWrapper::IsConnected() const {
-        return this->Implementation->AsyncClient.is_connected() && this->Implementation->Callback.Connected.load();
+        // Paho's own flag plus our callback-tracked flag (set by connected(), cleared by connection_lost()), so a
+        // connection reported lost reads as disconnected even if Paho has not updated its state yet.
+        const bool clientConnected = this->Implementation->AsyncClient.is_connected();
+        const bool notReportedLost = this->Implementation->Callback.Connected.load();
+        return clientConnected && notReportedLost;
     }
 
     const std::string& MqttWrapper::GetServerUri() const {

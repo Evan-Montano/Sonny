@@ -69,8 +69,8 @@ namespace Core {
             // Must check before constructing: a missing sub-index would otherwise be created empty and saved on destruction.
             if (HalfHourMultiIndex::FilesExist(segmentStartSecond, Shape, Training) == false) {
                 Logger::Warning(std::format(
-                    "No complete index files for the {}s input window in segment {}; that segment is skipped.",
-                    Shape.WindowSeconds,
+                    "No complete index files for the {} input window in segment {}; that segment is skipped.",
+                    Shape.Window.Description(),
                     segment
                 ));
                 _unavailable[segment] = true;
@@ -89,7 +89,7 @@ namespace Core {
             }
             catch (const std::exception &error) {
                 Logger::Error(
-                    std::format("Failed to load the {}s input index for segment {}: {}", Shape.WindowSeconds, segment, error.what()),
+                    std::format("Failed to load the {} input index for segment {}: {}", Shape.Window.Description(), segment, error.what()),
                     true
                 );
                 _unavailable[segment] = true;
@@ -100,35 +100,47 @@ namespace Core {
     }
 
     void SessionMultiIndex::UpdateMagnitudeDistanceScales() {
-        std::vector<NormalizationParameters> loadedParameters{};
+        for (MagnitudeDistanceScales& scales : _magnitudeDistanceScales) {
+            scales.clear();
+        }
 
-        for (const std::shared_ptr<HalfHourMultiIndex> &segment : _segments) {
-            if (segment != nullptr) {
-                loadedParameters.push_back(segment->GetNormalizationParameters());
+        for (const std::size_t resolutionSeconds : Shape.Window.Resolutions()) {
+            std::vector<NormalizationParameters> loadedParameters{};
+
+            for (const std::shared_ptr<HalfHourMultiIndex>& segment : _segments) {
+                if (segment != nullptr) {
+                    loadedParameters.push_back(segment->GetNormalizationParameters().at(resolutionSeconds));
+                }
+            }
+
+            const double referenceStdDev = PooledStandardDeviation(loadedParameters);
+
+            for (std::size_t segment = 0; segment < SEGMENT_COUNT; ++segment) {
+                if (_segments[segment] == nullptr) {
+                    continue;
+                }
+
+                const double segmentStdDev =
+                    _segments[segment]->GetNormalizationParameters().at(resolutionSeconds).StandardDeviation;
+
+                _magnitudeDistanceScales[segment][resolutionSeconds] = MagnitudeDistanceScale(segmentStdDev, referenceStdDev);
             }
         }
 
-        const double referenceStdDev = PooledStandardDeviation(loadedParameters);
-
+        // A segment with any unusable resolution cannot be put on the common scale at all.
         for (std::size_t segment = 0; segment < SEGMENT_COUNT; ++segment) {
-            _magnitudeDistanceScales[segment] = 0.0;
+            MagnitudeDistanceScales& scales = _magnitudeDistanceScales[segment];
 
-            if (_segments[segment] == nullptr) {
-                continue;
-            }
+            const bool allUsable = std::ranges::all_of(scales, [](const auto& entry) { return entry.second > 0.0; });
 
-            _magnitudeDistanceScales[segment] = MagnitudeDistanceScale(
-                _segments[segment]->GetNormalizationParameters().MidDeltaStddev,
-                referenceStdDev
-            );
-
-            if (_magnitudeDistanceScales[segment] > 0.0 == false) {
+            if (_segments[segment] != nullptr && allUsable == false) {
                 Logger::Warning(std::format(
-                    "The {}s input magnitude index for segment {} has no usable standard deviation; "
+                    "The {} input magnitude index for segment {} has no usable standard deviation; "
                     "its magnitude matches are left out.",
-                    Shape.WindowSeconds,
+                    Shape.Window.Description(),
                     segment
                 ));
+                scales.clear();
             }
         }
     }
@@ -164,17 +176,17 @@ namespace Core {
                 continue;
             }
 
-            HalfHourMultiIndex::MultiQueryResult segmentResults = _segments[segment]->Query(query, maxResults);
+            const MagnitudeDistanceScales& magnitudeScales = _magnitudeDistanceScales[segment];
 
-            // A positive factor keeps the segment's own nearest-first order, so the segment's
-            // nearest maxResults are still its nearest maxResults on the common scale.
-            const double magnitudeScale = _magnitudeDistanceScales[segment];
+            // Magnitude distances come back already converted to the common scale.
+            HalfHourMultiIndex::MultiQueryResult segmentResults = _segments[segment]->Query(query, maxResults, magnitudeScales);
 
-            if (magnitudeScale > 0.0) {
-                for (HalfHourIndex::QueryResult &result : segmentResults.MagnitudeResults) {
-                    result.Distance = static_cast<float>(static_cast<double>(result.Distance) * magnitudeScale);
-                    magnitudeCandidates.push_back(result);
-                }
+            if (magnitudeScales.empty() == false) {
+                magnitudeCandidates.insert(
+                    magnitudeCandidates.end(),
+                    segmentResults.MagnitudeResults.begin(),
+                    segmentResults.MagnitudeResults.end()
+                );
             }
 
             // Every segment uses the same direction-coordinate weights for a given input window,
@@ -240,10 +252,10 @@ namespace Core {
             const double count = static_cast<double>(segment.SampleCount);
 
             sampleCount += count;
-            sum += count * segment.MidDeltaMean;
+            sum += count * segment.Mean;
             sumOfSquares += count * (
-                segment.MidDeltaStddev * segment.MidDeltaStddev +
-                segment.MidDeltaMean * segment.MidDeltaMean
+                segment.StandardDeviation * segment.StandardDeviation +
+                segment.Mean * segment.Mean
             );
         }
 

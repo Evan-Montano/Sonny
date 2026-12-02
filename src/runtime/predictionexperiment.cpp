@@ -1,5 +1,5 @@
 // predictionexperiment.cpp
-// Implementation of the side-by-side forecast experiment.
+// Implementation of the forecast engine shared by the live and offline runtimes.
 
 #include "predictionexperiment.hpp"
 #include "common/logger.hpp"
@@ -17,12 +17,37 @@
 
 namespace Runtime {
 
+    namespace {
+
+        std::string DescribeTemporalWeighting(const Core::IndexShape& shape) {
+            if (shape.HalfLifeSeconds == 0.0) {
+                return "no temporal weighting";
+            }
+
+            return std::format("exp half-life {}s, mean weight {}", shape.HalfLifeSeconds, shape.AverageWeight);
+        }
+
+        /**
+         * @brief The single bucket width of a uniform window, or null for a mixed-resolution window.
+         * Kept in every event so analyses written before mixed-resolution windows keep working.
+         */
+        nlohmann::json UniformBucketSeconds(const Core::WindowLayout& window) {
+            if (window.HasSingleResolution()) {
+                return window.Resolutions().front();
+            }
+
+            return nullptr;
+        }
+
+    }
+
     PredictionExperiment::PredictionExperiment(Core::ExperimentSettings settings, const Core::TrainingCorpus* training)
         : Settings(std::move(settings)), Training(training), HistoricalRecords(training),
-          History(Settings.LongestWindow()) {
+          History(Settings.LongestWindowSeconds()) {
+        // Definitions that differ only in horizons, caps, or vote parameters search the same indexes.
         std::map<std::pair<Core::IndexShape, std::size_t>, std::shared_ptr<Core::SessionMultiIndex>> selections;
         for (const auto& index : Settings.Active()) {
-            auto& selection = selections[{index.Shape, index.Segments}];
+            auto& selection = selections[{index.Shape, index.HalfHourSegments}];
             if (!selection) selection = std::make_shared<Core::SessionMultiIndex>(index.Shape, training, &Cache);
             Slots.push_back({index, selection});
             MaxFutureSeconds = std::max(MaxFutureSeconds, index.Shape.FutureSeconds);
@@ -31,21 +56,40 @@ namespace Runtime {
 
     std::vector<std::string> PredictionExperiment::Status() const {
         std::vector<std::string> lines;
+
         for (const auto& slot : Slots) {
-            const auto& index = slot.Definition;
-            const auto& shape = index.Shape;
-            lines.push_back(std::format("{}  {}s/{}s  {}  segments {}/{}  horizons {}  caps {}  hits {}/{} ({:.1f}%)  {:.1f}ms",
-                                        index.Name, shape.WindowSeconds, shape.BucketSeconds,
-                                        shape.HalfLifeSeconds
-                                            ? std::format("exp HL {}s ×{}", shape.HalfLifeSeconds, shape.AverageWeight)
-                                            : "none",
-                                        nlohmann::json(slot.Index->LoadedSegments()).dump(), index.Segments,
-                                        nlohmann::json(index.Horizons).dump(), nlohmann::json(index.MatchCaps).dump(),
-                                        slot.Hits, slot.Scored, slot.Scored ? 100.0 * slot.Hits / slot.Scored : 0.0, slot.ForecastMs));
-            if (slot.LatestChange)
-                lines.back() += std::format("  {}s forecast {:+.4f} (cap {})", index.Horizons.front(),
-                                            *slot.LatestChange, index.MatchCaps.back());
+            const Core::IndexDefinition& index = slot.Definition;
+            const Core::IndexShape& shape = index.Shape;
+            const double hitPercent = slot.Scored ? 100.0 * slot.Hits / slot.Scored : 0.0;
+
+            std::string line = std::format(
+                "{}  window {}  {} dims  {}  half-hours {}/{}  horizons {}  caps {}  hits {}/{} ({:.1f}%)  {:.1f}ms",
+                index.Name,
+                shape.Window.Description(),
+                shape.Dimension(),
+                DescribeTemporalWeighting(shape),
+                nlohmann::json(slot.Index->LoadedSegments()).dump(),
+                index.HalfHourSegments,
+                nlohmann::json(index.Horizons).dump(),
+                nlohmann::json(index.MatchCaps).dump(),
+                slot.Hits,
+                slot.Scored,
+                hitPercent,
+                slot.ForecastMs
+            );
+
+            if (slot.LatestChange) {
+                line += std::format(
+                    "  {}s forecast {:+.4f} (cap {})",
+                    index.Horizons.front(),
+                    *slot.LatestChange,
+                    index.MatchCaps.back()
+                );
+            }
+
+            lines.push_back(std::move(line));
         }
+
         return lines;
     }
 
@@ -79,7 +123,7 @@ namespace Runtime {
                     throw std::invalid_argument("Short snapshot evaluation future");
                 row[i] =
                     PredictionAnalytics::Evaluate(forecasts[i]->Forecast, std::span(snapshot.Future).first(seconds),
-                                                  slot.Definition.Horizons, Settings.FlatEpsilon);
+                                                  slot.Definition.Horizons, Settings.FlatMoveEpsilon);
             }
         }
         return rows;
@@ -88,8 +132,8 @@ namespace Runtime {
     void PredictionExperiment::EnsureIndexLoaded(WindowSlot& slot, std::size_t segment) {
         if (slot.CenteredSegment == segment)
             return;
-        auto wanted = Core::SessionMultiIndex::SelectSegments(segment, slot.Definition.Segments,
-                                                              slot.Definition.Shape.SegmentCount());
+        auto wanted = Core::SessionMultiIndex::SelectSegments(segment, slot.Definition.HalfHourSegments,
+                                                              slot.Definition.Shape.EligibleHalfHourCount());
         slot.Index->LoadSegments(wanted);
         if (Training && slot.Index->LoadedSegments() != wanted)
             throw std::runtime_error(slot.Definition.Name + ": incomplete segment. Run Update Indexes.");
@@ -99,7 +143,7 @@ namespace Runtime {
     PredictionExperiment::ForecastRow
     PredictionExperiment::Predict(WindowSlot& slot, std::span<const Core::MLRecord> inputs, std::int64_t anchor) {
         const auto& index = slot.Definition;
-        const auto inputWindowSeconds = index.Shape.WindowSeconds;
+        const auto inputWindowSeconds = index.Shape.WindowSeconds();
         ForecastRow row(index.MatchCaps.size());
         const auto second = GetSecondsSinceMarketOpen(anchor);
         if (!second || *second + index.Shape.FutureSeconds >= SESSION_SECONDS || inputs.size() < inputWindowSeconds)
@@ -111,10 +155,11 @@ namespace Runtime {
         if (!slot.Index->LoadedSegmentCount())
             return row;
         const auto before = std::chrono::steady_clock::now();
+        // The newest WindowSeconds records end exactly at the anchor; nothing after it is visible here.
         const std::span<const Core::MLRecord> queryWindow = Core::LatestInputWindow(inputs, inputWindowSeconds);
 
-        // Each segment splits the raw window into |MidDelta| (normalized) and sign(MidDelta) queries.
-        // The results are already the nearest across every segment, ranked separately per sub-index.
+        // Each half-hour turns the raw window into normalized |displacement| and weighted sign(displacement)
+        // queries. The results are already the nearest across every half-hour, ranked separately per feature.
         const Core::HalfHourMultiIndex::MultiQueryResult results = slot.Index->Query(queryWindow, index.QueryResults);
 
         const std::vector<HistoricalMatch> magnitudeMatches =
@@ -125,8 +170,8 @@ namespace Runtime {
 
         if (magnitudeMatches.empty() || directionMatches.empty()) {
             Logger::Warning(
-                std::format("{}s input: not enough historical matches with a full future ({} magnitude, {} direction).",
-                            inputWindowSeconds, magnitudeMatches.size(), directionMatches.size()));
+                std::format("{}: not enough historical matches with a full future ({} magnitude, {} direction).",
+                            index.Name, magnitudeMatches.size(), directionMatches.size()));
             return row;
         }
 
@@ -137,7 +182,7 @@ namespace Runtime {
             const ForecastSummary& summary = row[i].emplace(BuildForecast(
                 std::span<const HistoricalMatch>(magnitudeMatches).first(std::min(matchCount, magnitudeMatches.size())),
                 std::span<const HistoricalMatch>(directionMatches).first(std::min(matchCount, directionMatches.size())),
-                anchor, index.Horizons, Settings.FlatEpsilon));
+                anchor, index.Horizons, Settings.FlatMoveEpsilon));
             if (Output)
                 WriteEvent({{"event", "forecast"},
                             {"match_cap", matchCount},
@@ -164,7 +209,7 @@ namespace Runtime {
                                                    const std::int64_t anchor) {
         std::vector<HistoricalMatch> matches{};
         const auto maxMatches = std::ranges::max(index.MatchCaps);
-        const auto inputWindowSeconds = index.Shape.WindowSeconds;
+        const auto inputWindowSeconds = index.Shape.WindowSeconds();
         matches.reserve(std::min(maxMatches, results.size()));
 
         nlohmann::json originsJson = nlohmann::json::array();
@@ -182,7 +227,8 @@ namespace Runtime {
                 continue;
             }
 
-            // Require a complete one-second future inside the historical session.
+            // Require a complete one-second future inside the historical session. The future starts at
+            // the historical anchor itself, never at a bucket boundary, whatever the window's resolutions.
             const std::size_t futureStart = Core::HistoricalFutureStart(result.RecordIndex, inputWindowSeconds);
             if (futureStart > day->size() || index.Shape.FutureSeconds > day->size() - futureStart) {
                 continue;
@@ -217,8 +263,20 @@ namespace Runtime {
         Output = &output;
         Mode = std::move(mode);
         Date = std::move(date);
+        // The raw snapshot is exactly what the user wrote; the derived summary records how each active
+        // definition was interpreted (uniform definitions become one-segment layouts).
+        nlohmann::json activeIndexes = nlohmann::json::array();
+        for (const Core::IndexDefinition& index : Settings.Active()) {
+            activeIndexes.push_back({{"index", index.Name},
+                                     {"shape", index.Shape.Identity()},
+                                     {"input_seconds", index.Shape.WindowSeconds()},
+                                     {"window_segments", index.Shape.Window.ToJson()},
+                                     {"dimension", index.Shape.Dimension()}});
+        }
+
         output << nlohmann::json{{"event", "configuration"},
                                  {"settings", Settings.Snapshot},
+                                 {"active_indexes", std::move(activeIndexes)},
                                  {"dataset", Training ? Training->Identity : ""}}
                       .dump()
                << '\n';
@@ -231,13 +289,14 @@ namespace Runtime {
                       {"mode", Mode},
                       {"source", Mode == "offline" ? "dukascopy" : "webull"},
                       {"index", index.Name},
-                      {"input_seconds", index.Shape.WindowSeconds},
+                      {"input_seconds", index.Shape.WindowSeconds()},
                       {"shape", index.Shape.Identity()},
-                      {"bucket_seconds", index.Shape.BucketSeconds},
+                      {"bucket_seconds", UniformBucketSeconds(index.Shape.Window)},
+                      {"window_segments", index.Shape.Window.ToJson()},
                       {"dimension", index.Shape.Dimension()},
                       {"half_life_seconds", index.Shape.HalfLifeSeconds},
                       {"average_weight", index.Shape.AverageWeight},
-                      {"segments", index.Segments},
+                      {"segments", index.HalfHourSegments},
                       {"horizons", index.Horizons}});
         if (const auto* corpus = Training) {
             event["training_before"] = corpus->Cutoff;
@@ -250,16 +309,21 @@ namespace Runtime {
 
     void PredictionExperiment::Score(WindowSlot& slot, PendingForecast& pending) {
         const auto& index = slot.Definition;
-        // All outstanding anchors share one bounded history. A reset supplies missing tail seconds.
-        const auto observed = static_cast<std::size_t>((RecentOutcomes.back().TimestampMs - pending.Anchor) / 1000);
-        std::vector<LiveRecord> future(RecentOutcomes.end() - observed, RecentOutcomes.end());
-        while (future.size() < index.Shape.FutureSeconds)
-            future.push_back({{}, pending.Anchor + static_cast<std::int64_t>(future.size() + 1) * 1000, false});
+        // All outstanding anchors share one bounded history of the newest seconds. When a reset scores a
+        // forecast early, the seconds that never arrived are padded as unobserved so those horizons
+        // are reported as incomplete rather than scored.
+        const auto secondsSinceAnchor =
+            static_cast<std::size_t>((RecentOutcomes.back().TimestampMs - pending.Anchor) / 1000);
+        std::vector<LiveRecord> future(RecentOutcomes.end() - secondsSinceAnchor, RecentOutcomes.end());
+        while (future.size() < index.Shape.FutureSeconds) {
+            const auto missingSecondMs = pending.Anchor + static_cast<std::int64_t>(future.size() + 1) * 1000;
+            future.push_back({.Record = {}, .TimestampMs = missingSecondMs, .Observed = false});
+        }
         for (std::size_t i = 0; i < pending.Row.size(); ++i) {
             if (!pending.Row[i])
                 continue;
             const auto report =
-                PredictionAnalytics::Evaluate(pending.Row[i]->Forecast, future, index.Horizons, Settings.FlatEpsilon);
+                PredictionAnalytics::Evaluate(pending.Row[i]->Forecast, future, index.Horizons, Settings.FlatMoveEpsilon);
             nlohmann::json outcomes = nlohmann::json::array();
             for (const auto& h : report.Horizons) {
                 nlohmann::json item{{"seconds", h.HorizonSeconds},
@@ -270,7 +334,7 @@ namespace Runtime {
                                     {"classification", "INCOMPLETE"}};
                 if (h.ActualChange) {
                     const auto classification =
-                        PredictionAnalytics::DirectionResult(h.PredictedChange, *h.ActualChange, Settings.FlatEpsilon);
+                        PredictionAnalytics::DirectionResult(h.PredictedChange, *h.ActualChange, Settings.FlatMoveEpsilon);
                     ++slot.Scored;
                     if (std::string_view(classification) == "HIT")
                         ++slot.Hits;
@@ -310,7 +374,7 @@ namespace Runtime {
         if (RecentOutcomes.size() > MaxFutureSeconds)
             RecentOutcomes.pop_front();
         const auto size = History.Push(record);
-        const bool predict = second % Settings.Interval == 0;
+        const bool predict = second % Settings.PredictionIntervalSeconds == 0;
         const auto inputs = predict ? History.LatestInputs() : std::vector<Core::MLRecord>{};
         for (auto& slot : Slots) {
             if (!slot.Pending.empty() && second - slot.Pending.front().Anchor / 1000 ==

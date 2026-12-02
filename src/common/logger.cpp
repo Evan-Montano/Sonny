@@ -7,9 +7,25 @@
 #include "../ui/ui.hpp"
 
 #include <stdexcept>
-#include <iostream>
 
 namespace fs = std::filesystem;
+
+namespace {
+    // Severity labels as they appear in log lines.
+    std::string LevelLabel(const Logger::Level level) {
+        switch (level) {
+            case Logger::Level::Debug: return "DEBUG";
+            case Logger::Level::Info: return "INFO";
+            case Logger::Level::Warning: return "WARN";
+            case Logger::Level::Error: return "ERROR";
+        }
+        return "";
+    }
+}
+
+fs::path Logger::CurrentLogFilePath() {
+    return LogDir / (Common::DateTime::GetCurrentDateTime().ToString_Date() + ".log");
+}
 
 void Logger::Start() {
     Logger::SetConsoleRefreshCallback([] {
@@ -24,17 +40,16 @@ void Logger::Start() {
             );
         }
 
-        const std::string date = Common::DateTime::GetCurrentDateTime().ToString_Date();
-        const fs::path log_file = LogDir / (date + ".log");
-        LogFile.open(log_file, std::ios::app);
+        const fs::path logFilePath = CurrentLogFilePath();
+        LogFile.open(logFilePath, std::ios::app);
 
         if (LogFile.is_open() == false) {
             throw std::runtime_error(
-                "Failed to open log file: " + log_file.string()
+                "Failed to open log file: " + logFilePath.string()
             );
         }
 
-        WorkerThread = std::thread(&Logger::Observer);
+        WorkerThread = std::thread(&Logger::ProcessQueue);
     }
 }
 
@@ -58,7 +73,7 @@ void Logger::Stop() {
 }
 
 bool Logger::ClearCurrentLogFile() {
-    const fs::path log_file = LogDir / (Common::DateTime::GetCurrentDateTime().ToString_Date() + ".log");
+    const fs::path logFilePath = CurrentLogFilePath();
     std::scoped_lock lock(Mutex, FileMutex);
 
     // Discard messages queued before the user's clear action so they cannot
@@ -71,26 +86,27 @@ bool Logger::ClearCurrentLogFile() {
         LogFile.close();
     }
 
-    std::ofstream cleared(log_file, std::ios::out | std::ios::trunc);
+    std::ofstream cleared(logFilePath, std::ios::out | std::ios::trunc);
     if (cleared.is_open() == false) return false;
     cleared.close();
 
     if (Running) {
-        LogFile.open(log_file, std::ios::out | std::ios::app);
+        LogFile.open(logFilePath, std::ios::out | std::ios::app);
         if (LogFile.is_open() == false) return false;
     }
 
     return true;
 }
 
-void Logger::Observer() {
+void Logger::ProcessQueue() {
     while (true) {
-        std::unique_lock lock(Mutex);
+        std::unique_lock queueLock(Mutex);
 
-        Cv.wait(lock, [] {
+        Cv.wait(queueLock, [] {
             return MessageQueue.empty() == false || Running == false;
         });
 
+        // Keep draining after Stop() so every message accepted before it is written.
         if (Running == false && MessageQueue.empty()) {
             break;
         }
@@ -98,39 +114,21 @@ void Logger::Observer() {
         LogStruct log = std::move(MessageQueue.front());
         MessageQueue.pop();
 
-        lock.unlock();
-        
-        std::string level_string;
-        switch (log.Level) {
-            case Level::Debug:
-                level_string = "DEBUG";
-                break;            
-            case Level::Info:
-                level_string = "INFO";
-                break;            
-            case Level::Warning:
-                level_string = "WARN";
-                break;            
-            case Level::Error:
-                level_string = "ERROR";
-                break;
-        }
-        
-        std::string time = Common::DateTime::GetCurrentDateTime().ToString_Time();
+        // Format without holding the lock so producers are not blocked.
+        queueLock.unlock();
 
-        const std::string formatted = 
-            "[" + time + "] "
-            "[" + level_string + "] "
-            + log.Message;
-        
+        const std::string time = Common::DateTime::GetCurrentDateTime().ToString_Time();
+        const std::string formatted = "[" + time + "] [" + LevelLabel(log.Level) + "] " + log.Message;
+
         {
-            std::scoped_lock lock(Mutex, FileMutex);
+            std::scoped_lock fileLock(Mutex, FileMutex);
+            // A clear happened after this message was queued; drop it from file and console.
             if (log.Generation != LogGeneration) continue;
             if (LogFile.is_open()) LogFile << formatted << '\n';
         }
 
         if (log.LogToConsole) {
-            std::lock_guard lock(Mutex);
+            std::lock_guard consoleLock(Mutex);
 
             ConsoleMessages.push_back(formatted);
 
